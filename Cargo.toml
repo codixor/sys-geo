@@ -16,25 +16,40 @@ default = []
 geo-ip-fallback = ["dep:rs-geoip"]
 
 [dependencies]
+futures-timer = { version = "3.0.4", features = ["wasm-bindgen"] }
 cfg-if = "1.0.5"
 thiserror = "2.0.21"
 rs-geoip = { version = "0.2.0", default-features = false, features = ["city"], optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))'.dependencies]
 zbus = "6.6.0"
-futures-timer = "3.0.4"
+zruntime = { version = "0.2.4", default-features = false, features = ["helper"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.101.0", features = ["Devices_Geolocation", "Foundation"] }
+windows = { version = "0.101.0", features = ["Devices_Geolocation", "Foundation", "Security_Authorization_AppCapabilityAccess", "Win32_Foundation"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Run the Android JNI callback and revocation regressions in a synthetic host JVM.
+futures-channel = "0.3"
+jni = { version = "0.22.4", features = ["invocation"] }
+jni-min-helper = "0.4.7"
+ndk-context = "0.1.1"
+tempfile = "3"
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-block2 = "0.6.2"
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "objc2"] }
+futures-channel = "0.3.34"
 objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSDate", "NSError", "NSObject", "NSObjCRuntime", "NSRunLoop", "NSString", "NSThread"] }
-objc2-core-location = { version = "0.3.2", default-features = false, features = ["std", "CLError", "CLLocation", "CLLocationManager", "CLLocationManagerDelegate"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSError", "NSObject", "NSString"] }
+objc2-core-location = { version = "0.3.2", default-features = false, features = ["std", "CLError", "CLErrorDomain", "CLLocation", "CLLocationManager", "CLLocationManagerDelegate"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSDate", "NSDictionary", "NSObjCRuntime", "NSRunLoop"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22.4"
+jni-min-helper = "0.4.7"
+futures-channel = "0.3"
 ndk-context = "0.1.1"
 
 [target.'cfg(target_os = "android")'.dev-dependencies]
@@ -44,6 +59,7 @@ log = "0.4.35"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3.107"
+web-time = "1.1"
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
 web-sys = { version = "0.3.107", features = [

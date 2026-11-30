@@ -1,588 +1,470 @@
 #![allow(unsafe_code)]
 
 use crate::{GeoPoint, PermissionStatus, SysGeoError};
+use futures_channel::oneshot;
 use jni::{
-    JavaVM,
+    Env, JavaVM,
     errors::Error as JniError,
     jni_sig, jni_str,
-    objects::{JClass, JObject, JValue},
+    objects::{JObject, JValue},
+    refs::{Global, LoaderContext},
     sys::jobject,
 };
+use jni_min_helper::DynamicProxy;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
-    thread,
+    sync::Mutex,
     time::Duration,
 };
 
 const ANDROID_BACKEND: &str = "android";
-const ANDROID_CONTEXT_UNAVAILABLE: &str =
-    "android system geolocation requires an initialized Android runtime context";
-const ANDROID_LOCATION_SERVICE_UNAVAILABLE: &str =
-    "android location service is not available on this device";
-const ACCESS_FINE_LOCATION: &str = "ACCESS_FINE_LOCATION";
-const ACCESS_COARSE_LOCATION: &str = "ACCESS_COARSE_LOCATION";
-const ACTIVE_PROVIDER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const CURRENT_LOCATION_MIN_API: i32 = 30;
+const MAX_CACHE_AGE_NANOS: i64 = 5 * 60 * 1_000_000_000;
 const PROVIDERS: [&str; 4] = ["fused", "gps", "network", "passive"];
-const ACTIVE_PROVIDERS: [&str; 3] = ["fused", "gps", "network"];
+const ACCESS_FINE_LOCATION: &str = "android.permission.ACCESS_FINE_LOCATION";
+const ACCESS_COARSE_LOCATION: &str = "android.permission.ACCESS_COARSE_LOCATION";
 
-#[allow(clippy::unused_async)]
-pub(super) async fn detect(timeout: Option<Duration>) -> Result<Option<GeoPoint>, SysGeoError> {
-    with_android_context(|env, context| detect_inner(env, context, timeout))
+// Keep the JNI exception intact until it can be classified in its JNI frame.
+#[derive(thiserror::Error, Debug)]
+enum AndroidError {
+    #[error(transparent)]
+    Jni(#[from] JniError),
+    #[error(transparent)]
+    Geo(#[from] SysGeoError),
 }
 
-#[allow(clippy::unused_async)]
-pub(super) async fn permission_status() -> Result<PermissionStatus, SysGeoError> {
-    with_android_context(permission_status_inner)
-}
-
-#[allow(clippy::unused_async)]
-pub(super) async fn request_permission() -> Result<PermissionStatus, SysGeoError> {
-    permission_status().await
-}
-
-fn with_android_context<T, F>(f: F) -> Result<T, SysGeoError>
-where
-    F: FnOnce(&mut jni::Env<'_>, &JObject<'_>) -> Result<T, SysGeoError>,
-{
-    let context = catch_unwind(AssertUnwindSafe(ndk_context::android_context))
-        .map_err(|_| SysGeoError::BackendUnavailable(ANDROID_CONTEXT_UNAVAILABLE))?;
-
-    // SAFETY: `ndk_context` stores the process JavaVM pointer for the active
-    // Android runtime and guarantees it stays valid while the runtime is alive.
-    let vm = unsafe { JavaVM::from_raw(context.vm().cast()) };
-
-    vm.attach_current_thread(
-        |env| -> Result<Result<T, SysGeoError>, jni::errors::Error> {
-            // SAFETY: `ndk_context` exposes a live Android `Context` handle.
-            // We only use this temporary wrapper to create a new local
-            // reference inside the current JNI frame before handing it to the
-            // rest of the backend.
-            let raw_context = unsafe { JObject::from_raw(env, context.context() as jobject) };
-            let local_context = env.new_local_ref(&raw_context)?;
-            Ok(f(env, &local_context))
-        },
-    )
-    .map_err(map_jni_error)?
-}
-
-fn detect_inner(
-    env: &mut jni::Env<'_>,
-    context: &JObject<'_>,
-    timeout: Option<Duration>,
-) -> Result<Option<GeoPoint>, SysGeoError> {
-    if !has_any_location_permission(env, context)? {
-        return Err(SysGeoError::PermissionRequired);
-    }
-
-    let manager = location_manager(env, context)?;
-    if let Some(timeout) = timeout {
-        match current_location(env, context, &manager, timeout)? {
-            ActiveLocationResult::Resolved(point) => return Ok(Some(point)),
-            ActiveLocationResult::Unavailable => {}
+impl AndroidError {
+    fn classify(self, env: &mut Env<'_>) -> SysGeoError {
+        match self {
+            Self::Geo(error) => error,
+            Self::Jni(error) => classify_jni_error(env, error),
         }
     }
-
-    latest_last_known_location(env, &manager)
 }
 
-enum ActiveLocationResult {
-    Resolved(GeoPoint),
-    Unavailable,
+type AndroidResult<T> = Result<T, AndroidError>;
+type Fix = Result<Option<GeoPoint>, SysGeoError>;
+
+pub(super) async fn detect(timeout: Option<Duration>) -> Fix {
+    // Each JNI frame closes before an await. Only owned global references
+    // survive while Android is acquiring the fix.
+    let mut active_returned_null = false;
+    if timeout.is_some()
+        && let Some(mut request) = with_android_context(|env, context| {
+            let fine = location_grant(env, context)?;
+            let manager = location_manager(env, context)?;
+            let sdk = sdk_int(env)?;
+            require_location_enabled(env, context, &manager, sdk)?;
+            if sdk >= CURRENT_LOCATION_MIN_API {
+                for name in PROVIDERS {
+                    if name != "passive" && provider_enabled(env, &manager, name, fine)? {
+                        return start_current_location(env, &manager, name).map(Some);
+                    }
+                }
+            }
+            Ok(None)
+        })?
+    {
+        let result = (&mut request.result)
+            .await
+            .map_err(|e| SysGeoError::platform_failure(ANDROID_BACKEND, e))?;
+        request.cancel = None;
+        if let Some(point) = result? {
+            return Ok(Some(point));
+        }
+        active_returned_null = true;
+    }
+    with_android_context(|env, context| {
+        let sdk = sdk_int(env)?;
+        latest_last_known_location(env, context, sdk, active_returned_null)
+    })
 }
 
-fn permission_status_inner(
-    env: &mut jni::Env<'_>,
-    context: &JObject<'_>,
-) -> Result<PermissionStatus, SysGeoError> {
-    if has_any_location_permission(env, context)? {
-        Ok(PermissionStatus::Granted)
-    } else {
-        Ok(PermissionStatus::Prompt)
+#[expect(clippy::unused_async, reason = "uniform platform API")]
+pub(super) async fn permission_status() -> Result<PermissionStatus, SysGeoError> {
+    with_android_context(|env, context| {
+        Ok(
+            if has_permission(env, context, ACCESS_FINE_LOCATION)?
+                || has_permission(env, context, ACCESS_COARSE_LOCATION)?
+            {
+                PermissionStatus::Granted
+            } else {
+                // PackageManager cannot tell whether the Activity can still prompt.
+                PermissionStatus::Unknown
+            },
+        )
+    })
+}
+
+pub(super) async fn request_permission() -> Result<PermissionStatus, SysGeoError> {
+    match permission_status().await? {
+        PermissionStatus::Granted => Ok(PermissionStatus::Granted),
+        _ => Err(SysGeoError::HostManagedPermission),
     }
 }
 
-fn has_any_location_permission(
-    env: &mut jni::Env<'_>,
-    context: &JObject<'_>,
-) -> Result<bool, SysGeoError> {
-    Ok(has_permission(env, context, ACCESS_FINE_LOCATION)?
-        || has_permission(env, context, ACCESS_COARSE_LOCATION)?)
+fn with_android_context<T>(
+    f: impl FnOnce(&mut Env<'_>, &JObject<'_>) -> AndroidResult<T>,
+) -> Result<T, SysGeoError> {
+    let context = catch_unwind(AssertUnwindSafe(ndk_context::android_context)).map_err(|_| {
+        SysGeoError::BackendUnavailable("Android runtime context is not initialized")
+    })?;
+    let raw: jobject = context.context().cast();
+    if raw.is_null() || context.vm().is_null() {
+        return Err(SysGeoError::BackendUnavailable(
+            "Android runtime context is missing",
+        ));
+    }
+    // SAFETY: ndk-context stores the host VM for this Android runtime.
+    let vm = unsafe { JavaVM::from_raw(context.vm().cast()) };
+    vm.attach_current_thread(|env| -> Result<_, JniError> {
+        let result = (|| {
+            // SAFETY: the host owns a live global Context reference. The cast
+            // borrows the handle only long enough to create our own local ref.
+            let borrowed = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+            let context = env.new_local_ref(&*borrowed)?;
+            f(env, &context)
+        })();
+        Ok(result.map_err(|error| error.classify(env)))
+    })
+    .map_err(|error| SysGeoError::platform_failure(ANDROID_BACKEND, error))?
 }
 
-fn has_permission(
-    env: &mut jni::Env<'_>,
-    context: &JObject<'_>,
-    permission_field: &str,
-) -> Result<bool, SysGeoError> {
+fn classify_jni_error(env: &mut Env<'_>, error: JniError) -> SysGeoError {
+    // SecurityException has subclasses (e.g. RecoverableSecurityException).
+    // Clear only after retaining the throwable so IsInstanceOf is legal.
+    let throwable = env.exception_occurred();
+    let exception: Option<&JObject<'_>> = if let Some(ref throwable) = throwable {
+        env.exception_clear();
+        Some(throwable.as_ref())
+    } else if let JniError::CaughtJavaException { ref exception, .. } = error {
+        Some(exception.as_obj())
+    } else {
+        None
+    };
+    if let Some(exception) = exception
+        && !exception.is_null()
+    {
+        match env.is_instance_of(exception, jni_str!("java/lang/SecurityException")) {
+            Ok(true) => return SysGeoError::PermissionDenied,
+            Ok(false) => {}
+            Err(_) => env.exception_clear(),
+        }
+    }
+    SysGeoError::platform_failure(ANDROID_BACKEND, error)
+}
+
+fn location_grant(env: &mut Env<'_>, context: &JObject<'_>) -> AndroidResult<bool> {
+    let fine = has_permission(env, context, ACCESS_FINE_LOCATION)?;
+    if !fine && !has_permission(env, context, ACCESS_COARSE_LOCATION)? {
+        return Err(SysGeoError::PermissionRequired.into());
+    }
+    Ok(fine)
+}
+
+fn has_permission(env: &mut Env<'_>, context: &JObject<'_>, name: &str) -> AndroidResult<bool> {
     let package_manager = env
         .call_method(
             context,
             jni_str!("getPackageManager"),
             jni_sig!("()Landroid/content/pm/PackageManager;"),
             &[],
-        )
-        .map_err(map_jni_error)?
-        .l()
-        .map_err(map_jni_error)?;
+        )?
+        .l()?;
     let package_name = env
         .call_method(
             context,
             jni_str!("getPackageName"),
             jni_sig!("()Ljava/lang/String;"),
             &[],
-        )
-        .map_err(map_jni_error)?
-        .l()
-        .map_err(map_jni_error)?;
-    let permission = match permission_field {
-        ACCESS_FINE_LOCATION => env
-            .get_static_field(
-                jni_str!("android/Manifest$permission"),
-                jni_str!("ACCESS_FINE_LOCATION"),
-                jni_sig!("Ljava/lang/String;"),
-            )
-            .map_err(map_jni_error)?
-            .l()
-            .map_err(map_jni_error)?,
-        ACCESS_COARSE_LOCATION => env
-            .get_static_field(
-                jni_str!("android/Manifest$permission"),
-                jni_str!("ACCESS_COARSE_LOCATION"),
-                jni_sig!("Ljava/lang/String;"),
-            )
-            .map_err(map_jni_error)?
-            .l()
-            .map_err(map_jni_error)?,
-        _ => {
-            return Err(SysGeoError::platform_failure(
-                ANDROID_BACKEND,
-                format!("unknown Android permission field: {permission_field}"),
-            ));
-        }
-    };
-    let granted = env
-        .get_static_field(
-            jni_str!("android/content/pm/PackageManager"),
-            jni_str!("PERMISSION_GRANTED"),
-            jni_sig!("I"),
-        )
-        .map_err(map_jni_error)?
-        .i()
-        .map_err(map_jni_error)?;
-
+        )?
+        .l()?;
+    let permission = env.new_string(name)?;
     let result = env
         .call_method(
             &package_manager,
             jni_str!("checkPermission"),
             jni_sig!("(Ljava/lang/String;Ljava/lang/String;)I"),
             &[JValue::Object(&permission), JValue::Object(&package_name)],
-        )
-        .map_err(map_jni_error)?
-        .i()
-        .map_err(map_jni_error)?;
+        )?
+        .i()?;
+    Ok(result == 0) // PackageManager.PERMISSION_GRANTED
+}
 
-    Ok(result == granted)
+fn sdk_int(env: &mut Env<'_>) -> AndroidResult<i32> {
+    Ok(env
+        .get_static_field(
+            jni_str!("android/os/Build$VERSION"),
+            jni_str!("SDK_INT"),
+            jni_sig!("I"),
+        )?
+        .i()?)
 }
 
 fn location_manager<'local>(
-    env: &mut jni::Env<'local>,
+    env: &mut Env<'local>,
     context: &JObject<'_>,
-) -> Result<JObject<'local>, SysGeoError> {
-    let service_name = env
-        .get_static_field(
-            jni_str!("android/content/Context"),
-            jni_str!("LOCATION_SERVICE"),
-            jni_sig!("Ljava/lang/String;"),
-        )
-        .map_err(map_jni_error)?
-        .l()
-        .map_err(map_jni_error)?;
+) -> AndroidResult<JObject<'local>> {
+    let name = env.new_string("location")?;
     let manager = env
         .call_method(
             context,
             jni_str!("getSystemService"),
             jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
-            &[JValue::Object(&service_name)],
-        )
-        .map_err(map_jni_error)?
-        .l()
-        .map_err(map_jni_error)?;
-
+            &[JValue::Object(&name)],
+        )?
+        .l()?;
     if manager.is_null() {
-        return Err(SysGeoError::BackendUnavailable(
-            ANDROID_LOCATION_SERVICE_UNAVAILABLE,
-        ));
+        return Err(
+            SysGeoError::BackendUnavailable("Android location service is unavailable").into(),
+        );
     }
-
     Ok(manager)
 }
 
-fn current_location(
-    env: &mut jni::Env<'_>,
+fn require_location_enabled(
+    env: &mut Env<'_>,
     context: &JObject<'_>,
     manager: &JObject<'_>,
-    timeout: Duration,
-) -> Result<ActiveLocationResult, SysGeoError> {
-    if sdk_int(env)? < CURRENT_LOCATION_MIN_API {
-        return Ok(ActiveLocationResult::Unavailable);
+    sdk: i32,
+) -> AndroidResult<()> {
+    let enabled = if sdk >= 28 {
+        env.call_method(manager, jni_str!("isLocationEnabled"), jni_sig!("()Z"), &[])?
+            .z()?
+    } else {
+        let resolver = env
+            .call_method(
+                context,
+                jni_str!("getContentResolver"),
+                jni_sig!("()Landroid/content/ContentResolver;"),
+                &[],
+            )?
+            .l()?;
+        let setting = env.new_string("location_mode")?;
+        // The overload without a default propagates a missing/invalid setting
+        // as an ambiguous failure. LOCATION_MODE_OFF is zero.
+        env.call_static_method(
+            jni_str!("android/provider/Settings$Secure"),
+            jni_str!("getInt"),
+            jni_sig!("(Landroid/content/ContentResolver;Ljava/lang/String;)I"),
+            &[JValue::Object(&resolver), JValue::Object(&setting)],
+        )?
+        .i()?
+            != 0
+    };
+    if !enabled {
+        return Err(SysGeoError::PermissionDenied.into());
     }
+    Ok(())
+}
 
-    let Some(provider_name) = active_provider(env, context, manager)? else {
-        return Ok(ActiveLocationResult::Unavailable);
-    };
-    let Some(consumer) = future_consumer(env)? else {
-        return Ok(ActiveLocationResult::Unavailable);
-    };
-    let future = consumer.future;
-    let cancellation_signal = env
-        .new_object(
-            const { jni_str!("android/os/CancellationSignal") },
-            jni_sig!("()V"),
-            &[],
-        )
-        .map_err(map_jni_error)?;
-    let executor = env
+fn provider_enabled(
+    env: &mut Env<'_>,
+    manager: &JObject<'_>,
+    name: &str,
+    fine: bool,
+) -> AndroidResult<bool> {
+    if name == "gps" && !fine {
+        return Ok(false);
+    }
+    let name = env.new_string(name)?;
+    Ok(env
         .call_method(
-            context,
-            jni_str!("getMainExecutor"),
-            jni_sig!("()Ljava/util/concurrent/Executor;"),
-            &[],
-        )
-        .map_err(map_jni_error)?
-        .l()
-        .map_err(map_jni_error)?;
-    let provider = env.new_string(provider_name).map_err(map_jni_error)?;
+            manager,
+            jni_str!("isProviderEnabled"),
+            jni_sig!("(Ljava/lang/String;)Z"),
+            &[JValue::Object(&name)],
+        )?
+        .z()?)
+}
 
+struct CurrentLocation {
+    result: oneshot::Receiver<Fix>,
+    cancel: Option<Global<JObject<'static>>>,
+    vm: JavaVM,
+    consumer: DynamicProxy,
+}
+
+impl Drop for CurrentLocation {
+    fn drop(&mut self) {
+        if let Some(signal) = self.cancel.take() {
+            let _ = self.vm.attach_current_thread(|env| {
+                env.call_method(&signal, jni_str!("cancel"), jni_sig!("()V"), &[])?;
+                Ok::<_, JniError>(())
+            });
+        }
+    }
+}
+
+fn start_current_location(
+    env: &mut Env<'_>,
+    manager: &JObject<'_>,
+    provider: &str,
+) -> AndroidResult<CurrentLocation> {
+    let (consumer, result) = location_consumer(env)?;
+    // Callback delivery does not require the caller's main Looper to be running.
+    let executor = env
+        .call_static_method(
+            jni_str!("java/util/concurrent/ForkJoinPool"),
+            jni_str!("commonPool"),
+            jni_sig!("()Ljava/util/concurrent/ForkJoinPool;"),
+            &[],
+        )?
+        .l()?;
+    let signal = env.new_object(
+        const { jni_str!("android/os/CancellationSignal") },
+        jni_sig!("()V"),
+        &[],
+    )?;
+    let provider = env.new_string(provider)?;
+    let request = CurrentLocation {
+        result,
+        cancel: Some(env.new_global_ref(&signal)?),
+        vm: env.get_java_vm()?,
+        consumer,
+    };
     env.call_method(
         manager,
         jni_str!("getCurrentLocation"),
-        jni_sig!(
-            "(Ljava/lang/String;Landroid/os/CancellationSignal;Ljava/util/concurrent/Executor;Ljava/util/function/Consumer;)V"
-        ),
+        jni_sig!("(Ljava/lang/String;Landroid/os/CancellationSignal;Ljava/util/concurrent/Executor;Ljava/util/function/Consumer;)V"),
         &[
             JValue::Object(&provider),
-            JValue::Object(&cancellation_signal),
+            JValue::Object(&signal),
             JValue::Object(&executor),
-            JValue::Object(&consumer.consumer),
+            JValue::Object(&request.consumer),
         ],
     )
-    .map_err(map_jni_error)?;
+    // Classify and clear a registration exception before the guard cancels.
+    .map_err(|error| classify_jni_error(env, error))?;
+    Ok(request)
+}
 
-    let start = std::time::Instant::now();
-    loop {
-        let is_done = env
-            .call_method(&future, jni_str!("isDone"), jni_sig!("()Z"), &[])
-            .map_err(map_jni_error)?
-            .z()
-            .map_err(map_jni_error)?;
-        if is_done {
-            let location = env
-                .call_method(
-                    &future,
-                    jni_str!("getNow"),
-                    jni_sig!("(Ljava/lang/Object;)Ljava/lang/Object;"),
-                    &[JValue::Object(&JObject::null())],
-                )
-                .map_err(map_jni_error)?
-                .l()
-                .map_err(map_jni_error)?;
-            if location.is_null() {
-                return Ok(ActiveLocationResult::Unavailable);
+fn location_consumer(env: &mut Env<'_>) -> AndroidResult<(DynamicProxy, oneshot::Receiver<Fix>)> {
+    // The proxy library checks then loads its Java bindings on first use.
+    // Two concurrent first requests must not define its handler class twice.
+    static BUILD_PROXY: Mutex<()> = Mutex::new(());
+    let _building = BUILD_PROXY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (sender, result) = oneshot::channel();
+    let sender = Mutex::new(Some(sender));
+    let consumer = DynamicProxy::build(
+        env,
+        &LoaderContext::None,
+        [jni_str!("java/util/function/Consumer")],
+        move |env, _, args| {
+            let sender = sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(sender) = sender {
+                let result = (|| {
+                    let location = args.get_element(env, 0)?;
+                    if location.is_null() {
+                        Ok(None)
+                    } else {
+                        point_from_location(env, &location).map(Some)
+                    }
+                })();
+                let _ = sender.send(result.map_err(|error: AndroidError| error.classify(env)));
             }
-
-            let point = point_from_location(env, &location)?;
-            return Ok(ActiveLocationResult::Resolved(point));
-        }
-
-        if start.elapsed() >= timeout {
-            env.call_method(
-                &cancellation_signal,
-                jni_str!("cancel"),
-                jni_sig!("()V"),
-                &[],
-            )
-            .map_err(map_jni_error)?;
-            return Err(SysGeoError::Timeout);
-        }
-
-        thread::sleep(ACTIVE_PROVIDER_POLL_INTERVAL.min(timeout));
-    }
-}
-
-struct CurrentLocationConsumer<'local> {
-    future: JObject<'local>,
-    consumer: JObject<'local>,
-}
-
-fn future_consumer<'local>(
-    env: &mut jni::Env<'local>,
-) -> Result<Option<CurrentLocationConsumer<'local>>, SysGeoError> {
-    let future = env
-        .new_object(
-            const { jni_str!("java/util/concurrent/CompletableFuture") },
-            jni_sig!("()V"),
-            &[],
-        )
-        .map_err(map_jni_error)?;
-
-    let Some(consumer_class) = optional_class_for_name(env, "java.util.function.Consumer")? else {
-        return Ok(None);
-    };
-    let Some(method_handle_proxies) =
-        optional_class_for_name(env, "java.lang.invoke.MethodHandleProxies")?
-    else {
-        return Ok(None);
-    };
-    let lookup = env
-        .call_static_method(
-            jni_str!("java/lang/invoke/MethodHandles"),
-            jni_str!("publicLookup"),
-            jni_sig!("()Ljava/lang/invoke/MethodHandles$Lookup;"),
-            &[],
-        )
-        .map_err(map_jni_error)?
-        .l()
-        .map_err(map_jni_error)?;
-    let future_class = env.get_object_class(&future).map_err(map_jni_error)?;
-    let method_name = env.new_string("complete").map_err(map_jni_error)?;
-    let method_type = complete_method_type(env)?;
-    let method_handle = env
-        .call_method(
-            &lookup,
-            jni_str!("findVirtual"),
-            jni_sig!(
-                "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"
-            ),
-            &[
-                JValue::Object(future_class.as_ref()),
-                JValue::Object(&method_name),
-                JValue::Object(&method_type),
-            ],
-        )
-        .map_err(map_jni_error)?
-        .l()
-        .map_err(map_jni_error)?;
-    let bound_method_handle = env
-        .call_method(
-            &method_handle,
-            jni_str!("bindTo"),
-            jni_sig!("(Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;"),
-            &[JValue::Object(&future)],
-        )
-        .map_err(map_jni_error)?
-        .l()
-        .map_err(map_jni_error)?;
-    let consumer_interface: &JObject<'_> = consumer_class.as_ref();
-    let consumer = env
-        .call_static_method(
-            &method_handle_proxies,
-            jni_str!("asInterfaceInstance"),
-            jni_sig!("(Ljava/lang/Class;Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;"),
-            &[
-                JValue::Object(consumer_interface),
-                JValue::Object(&bound_method_handle),
-            ],
-        )
-        .map_err(map_jni_error)?
-        .l()
-        .map_err(map_jni_error)?;
-
-    Ok(Some(CurrentLocationConsumer { future, consumer }))
-}
-
-fn complete_method_type<'local>(
-    env: &mut jni::Env<'local>,
-) -> Result<JObject<'local>, SysGeoError> {
-    let class_class = env
-        .find_class(const { jni_str!("java/lang/Class") })
-        .map_err(map_jni_error)?;
-    let params = env
-        .new_object_array(1, &class_class, JObject::null())
-        .map_err(map_jni_error)?;
-    let object_class = env
-        .find_class(const { jni_str!("java/lang/Object") })
-        .map_err(map_jni_error)?;
-    let object_class_object: &JObject<'_> = object_class.as_ref();
-    params
-        .set_element(env, 0, object_class_object)
-        .map_err(map_jni_error)?;
-    let boolean_type = env
-        .get_static_field(
-            jni_str!("java/lang/Boolean"),
-            jni_str!("TYPE"),
-            jni_sig!("Ljava/lang/Class;"),
-        )
-        .map_err(map_jni_error)?
-        .l()
-        .map_err(map_jni_error)?;
-
-    env.call_static_method(
-        jni_str!("java/lang/invoke/MethodType"),
-        jni_str!("methodType"),
-        jni_sig!("(Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/invoke/MethodType;"),
-        &[
-            JValue::Object(&boolean_type),
-            JValue::Object(params.as_ref()),
-        ],
-    )
-    .map_err(map_jni_error)?
-    .l()
-    .map_err(map_jni_error)
-}
-
-fn optional_class_for_name<'local>(
-    env: &mut jni::Env<'local>,
-    class_name: &str,
-) -> Result<Option<JClass<'local>>, SysGeoError> {
-    let name = env.new_string(class_name).map_err(map_jni_error)?;
-    let class = match JClass::for_name(env, &name) {
-        Ok(class) => class,
-        Err(JniError::JavaException) => {
-            let _ = env.exception_catch();
-            return Ok(None);
-        }
-        Err(error) => return Err(map_jni_error(error)),
-    };
-
-    Ok(Some(class))
-}
-
-fn sdk_int(env: &mut jni::Env<'_>) -> Result<i32, SysGeoError> {
-    env.get_static_field(
-        jni_str!("android/os/Build$VERSION"),
-        jni_str!("SDK_INT"),
-        jni_sig!("I"),
-    )
-    .map_err(map_jni_error)?
-    .i()
-    .map_err(map_jni_error)
-}
-
-fn active_provider(
-    env: &mut jni::Env<'_>,
-    context: &JObject<'_>,
-    manager: &JObject<'_>,
-) -> Result<Option<&'static str>, SysGeoError> {
-    let fine_permission = has_permission(env, context, ACCESS_FINE_LOCATION)?;
-    let coarse_permission = has_permission(env, context, ACCESS_COARSE_LOCATION)?;
-
-    for provider_name in ACTIVE_PROVIDERS {
-        if provider_name == "fused" && !(fine_permission || coarse_permission) {
-            continue;
-        }
-        if provider_name == "gps" && !fine_permission {
-            continue;
-        }
-        if provider_name == "network" && !(fine_permission || coarse_permission) {
-            continue;
-        }
-        if is_provider_enabled(env, manager, provider_name)? {
-            return Ok(Some(provider_name));
-        }
-    }
-
-    Ok(None)
-}
-
-fn is_provider_enabled(
-    env: &mut jni::Env<'_>,
-    manager: &JObject<'_>,
-    provider_name: &str,
-) -> Result<bool, SysGeoError> {
-    let provider = env.new_string(provider_name).map_err(map_jni_error)?;
-    match env.call_method(
-        manager,
-        jni_str!("isProviderEnabled"),
-        jni_sig!("(Ljava/lang/String;)Z"),
-        &[JValue::Object(&provider)],
-    ) {
-        Ok(value) => value.z().map_err(map_jni_error),
-        Err(JniError::JavaException) => {
-            let _ = env.exception_catch();
-            Ok(false)
-        }
-        Err(error) => Err(map_jni_error(error)),
-    }
+            Ok(JObject::null())
+        },
+    )?;
+    Ok((consumer, result))
 }
 
 fn latest_last_known_location(
-    env: &mut jni::Env<'_>,
-    manager: &JObject<'_>,
-) -> Result<Option<GeoPoint>, SysGeoError> {
+    env: &mut Env<'_>,
+    context: &JObject<'_>,
+    sdk: i32,
+    active_returned_null: bool,
+) -> AndroidResult<Option<GeoPoint>> {
+    let fine = location_grant(env, context)?;
+    let manager = location_manager(env, context)?;
+    require_location_enabled(env, context, &manager, sdk)?;
     let mut newest_fix = None;
-
-    for provider_name in PROVIDERS {
-        if !is_provider_enabled(env, manager, provider_name)? {
+    let mut last_reply_null = active_returned_null;
+    for name in PROVIDERS {
+        // Android 10 and earlier require fine access for the passive provider.
+        if name == "passive" && !fine && sdk < 30 {
             continue;
         }
-
-        let provider = env.new_string(provider_name).map_err(map_jni_error)?;
+        if !provider_enabled(env, &manager, name, fine)? {
+            continue;
+        }
+        let provider = env.new_string(name)?;
         let location = env
             .call_method(
-                manager,
+                &manager,
                 jni_str!("getLastKnownLocation"),
                 jni_sig!("(Ljava/lang/String;)Landroid/location/Location;"),
                 &[JValue::Object(&provider)],
-            )
-            .map_err(map_jni_error)?
-            .l()
-            .map_err(map_jni_error)?;
-        if location.is_null() {
+            )?
+            .l()?;
+        last_reply_null = location.is_null();
+        if last_reply_null {
             continue;
         }
-
-        let point = point_from_location(env, &location)?;
         let timestamp = env
-            .call_method(&location, jni_str!("getTime"), jni_sig!("()J"), &[])
-            .map_err(map_jni_error)?
-            .j()
-            .map_err(map_jni_error)?;
-
-        if newest_fix
-            .as_ref()
-            .is_none_or(|(best_timestamp, _)| timestamp > *best_timestamp)
+            .call_method(
+                &location,
+                jni_str!("getElapsedRealtimeNanos"),
+                jni_sig!("()J"),
+                &[],
+            )?
+            .j()?;
+        let now = env
+            .call_static_method(
+                jni_str!("android/os/SystemClock"),
+                jni_str!("elapsedRealtimeNanos"),
+                jni_sig!("()J"),
+                &[],
+            )?
+            .j()?;
+        if cache_is_fresh(timestamp, now)
+            && newest_fix
+                .as_ref()
+                .is_none_or(|(best, _)| timestamp > *best)
         {
-            newest_fix = Some((timestamp, point));
+            newest_fix = Some((timestamp, point_from_location(env, &location)?));
         }
     }
-
-    Ok(newest_fix.map(|(_, point)| point))
-}
-
-fn point_from_location(
-    env: &mut jni::Env<'_>,
-    location: &JObject<'_>,
-) -> Result<GeoPoint, SysGeoError> {
-    let latitude = env
-        .call_method(location, jni_str!("getLatitude"), jni_sig!("()D"), &[])
-        .map_err(map_jni_error)?
-        .d()
-        .map_err(map_jni_error)?;
-    let longitude = env
-        .call_method(location, jni_str!("getLongitude"), jni_sig!("()D"), &[])
-        .map_err(map_jni_error)?
-        .d()
-        .map_err(map_jni_error)?;
-
-    checked_point(latitude, longitude)
-}
-
-fn checked_point(latitude: f64, longitude: f64) -> Result<GeoPoint, SysGeoError> {
-    if !latitude.is_finite()
-        || !longitude.is_finite()
-        || !(-90.0..=90.0).contains(&latitude)
-        || !(-180.0..=180.0).contains(&longitude)
-    {
-        return Err(SysGeoError::InvalidCoordinates);
+    if let Some((_, point)) = newest_fix {
+        return Ok(Some(point));
     }
+    location_grant(env, context)?;
+    require_location_enabled(env, context, &manager, sdk)?;
+    if last_reply_null {
+        // AppOps can silently reject a location read even when both the runtime
+        // permission and global switch are enabled. Null alone is inconclusive.
+        return Err(SysGeoError::platform_failure(
+            ANDROID_BACKEND,
+            "no location returned; access for this operation could not be verified",
+        )
+        .into());
+    }
+    Ok(None)
+}
 
+fn cache_is_fresh(timestamp: i64, now: i64) -> bool {
+    timestamp > 0 && timestamp <= now && now - timestamp <= MAX_CACHE_AGE_NANOS
+}
+
+fn point_from_location(env: &mut Env<'_>, location: &JObject<'_>) -> AndroidResult<GeoPoint> {
+    let latitude = env
+        .call_method(location, jni_str!("getLatitude"), jni_sig!("()D"), &[])?
+        .d()?;
+    let longitude = env
+        .call_method(location, jni_str!("getLongitude"), jni_sig!("()D"), &[])?
+        .d()?;
     Ok(GeoPoint {
         latitude,
         longitude,
-    })
+    }
+    .validated()?)
 }
 
-fn map_jni_error(error: jni::errors::Error) -> SysGeoError {
-    SysGeoError::platform_failure(ANDROID_BACKEND, error)
-}
+#[cfg(test)]
+#[path = "../../tests/unit/android_backend_tests.rs"]
+mod tests;

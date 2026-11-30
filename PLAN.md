@@ -173,7 +173,7 @@ Current proof reality:
 - Windows / iOS / Android / wasm entries in the target matrix are compile coverage
 - host `cargo test` gives real runtime proof only for the current host backend
 - Linux now has a real Docker proof for the GeoClue D-Bus backend path using a fake
-  GeoClue service on a real session bus; a full desktop GeoClue provider session is still
+  GeoClue service on an isolated system bus; a full desktop GeoClue provider session is still
   a stronger environment-specific check, but Linux is no longer compile-only
 - wasm browser and Android emulator now have dedicated runtime proof scripts instead of
   being implied by target compilation

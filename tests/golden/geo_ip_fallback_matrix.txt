@@ -11,16 +11,16 @@ lookup_calls=1
 outcome=Ok(Some(point=(34.4000,132.4500), source=GeoIp(PackedPagedMmap), accuracy=ApproximateIp, city=Hiroshima, country=JP))
 
 case=platform_failure
-lookup_calls=1
-outcome=Ok(Some(point=(34.4000,132.4500), source=GeoIp(PackedPagedMmap), accuracy=ApproximateIp, city=Hiroshima, country=JP))
+lookup_calls=0
+outcome=Err(System(PlatformFailure(android,provider failure)))
 
 case=invalid_coordinates
 lookup_calls=1
 outcome=Ok(Some(point=(34.4000,132.4500), source=GeoIp(PackedPagedMmap), accuracy=ApproximateIp, city=Hiroshima, country=JP))
 
 case=timeout
-lookup_calls=1
-outcome=Ok(Some(point=(34.4000,132.4500), source=GeoIp(PackedPagedMmap), accuracy=ApproximateIp, city=Hiroshima, country=JP))
+lookup_calls=0
+outcome=Err(System(Timeout))
 
 case=permission_denied
 lookup_calls=0
@@ -30,6 +30,10 @@ case=permission_required
 lookup_calls=0
 outcome=Err(System(PermissionRequired))
 
+case=host_managed
+lookup_calls=0
+outcome=Err(System(HostManagedPermission))
+
 case=fallback_none
 lookup_calls=1
 outcome=Ok(None)
@@ -37,3 +41,6 @@ outcome=Ok(None)
 case=both_fail
 lookup_calls=1
 outcome=Err(Both(system=BackendUnavailable(no system backend), geo_ip=InvalidCoordinates))
+
+case=packed_resolver_ipv6
+outcome=Ok(None)

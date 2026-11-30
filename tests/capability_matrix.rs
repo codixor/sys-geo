@@ -46,6 +46,7 @@ fn capability_summary() -> String {
         PermissionStatus::Granted,
         PermissionStatus::Denied,
         PermissionStatus::Prompt,
+        PermissionStatus::Unknown,
         PermissionStatus::Unsupported,
     ];
 

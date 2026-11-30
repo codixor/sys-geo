@@ -20,71 +20,21 @@ pub async fn permission_status() -> Result<PermissionStatus, SysGeoError>;
 pub async fn request_permission() -> Result<PermissionStatus, SysGeoError>;
 ```
 
-Today, platform dispatch is real across the main target families:
+## Platform permissions and timeouts
 
-- Windows has the first actual native backend through WinRT `Geolocator`
-- Linux/BSD has a real GeoClue2 backend over D-Bus
-- macOS and iOS now share a real Core Location backend
-- Android now has a real JNI backend over `LocationManager`
-- the retained Android proof lane is host-backed by a Makepad Android activity
-  via `sys-android-env`, so the activity/JNI seam stays part of the proof
-  surface instead of being hidden behind the library boundary
-- Browser/wasm has a real `web-sys` geolocation backend
+| Platform | Read permission and acquire a fix | Request permission |
+| --- | --- | --- |
+| Windows | Checks the location app capability before requesting a position. Access revocation returns `PermissionDenied`. Windows versions without the capability API report `Unknown` and require an explicit grant in the current process. | Call `request_permission()` from a foreground UI thread to display the Windows prompt. |
+| Linux/BSD | Connects to GeoClue2 on the system D-Bus. A running service reports `Unknown` consent until the desktop agent decides. Headless sessions skip GeoClue; `SYS_GEO_SKIP_GEOCLUE=1` explicitly disables it. | The desktop agent manages consent. The helper returns `HostManagedPermission` when consent belongs to the host. |
+| Android | Checks the app's current runtime grants. A missing grant reports `Unknown` because the activity may need to open Settings. Detection requires a grant. Cached fixes use monotonic age and expire after five minutes. If enabled providers return only null readings, Android can be withholding location under its app access policy. This outcome also skips IP fallback. | Request runtime permissions from the host activity when the helper returns `HostManagedPermission`. |
+| macOS / iOS | Core Location delegates deliver the result on the main run loop. Keep the host event loop running while awaiting either operation. Undetermined consent yields `PermissionRequired` during detection. | Explicitly requests authorization. Configure the location usage descriptions in the app's Info.plist. |
+| Browser | Uses the Permissions API where available and reports `Unknown` if the status cannot be read. Detection can display the browser's location prompt. | Starts a cancellable geolocation watch and clears it after the first result, error or cancellation. |
 
-## Direction
-
-Current backend shape:
-
-- Linux/BSD via GeoClue2 and `zbus` (implemented)
-- Linux/BSD now fast-paths to backend-unavailable behavior on
-  headless/server/WSL-style sessions that do not look like a real desktop
-  geolocation environment, instead of forcing slow session-bus attempts
-- set `SYS_GEO_SKIP_GEOCLUE=1` to force that fast-path explicitly on
-  server-style deployments
-- Windows via WinRT and `windows` (implemented)
-- macOS and iOS via Core Location (implemented)
-- Android via `jni` and `ndk-context` (implemented)
-- WASM via `web-sys` (implemented)
-
-Current additive helper status:
-
-- `permission_status()` exists now
-- `request_permission()` exists now for explicit prompt-first flows
-- Windows has a best-effort status mapping through `Geolocator::LocationStatus()`
-- Linux/BSD maps GeoClue availability to a best-effort `Prompt` or
-  `Unsupported` state
-- Apple maps Core Location authorization status directly, exposes an explicit
-  `request_permission()` prompt path, and requires both prompt and one-shot
-  detection calls to run on the main thread
-- wasm maps browser Permissions API states where available and now drives a
-  real `navigator.geolocation.getCurrentPosition(...)` call from
-  `request_permission()` so browser prompt-first flows do not silently degrade
-  to a status-only query
-- Android maps manifest/runtime permission availability directly and returns
-  `PermissionRequired` when location access has not been granted
-
-Android-specific notes:
-
-- the first Android backend is intentionally pure Rust and avoids Java helper
-  glue
-- `detect()` keeps the lightweight cached path and returns the newest enabled
-  provider's `getLastKnownLocation(...)` result
-- `detect_with_timeout(...)` now attempts a real
-  `LocationManager.getCurrentLocation(...)` one-shot request on API 30+
-- if the runtime cannot build the reflective callback bridge for that active
-  path, Android falls back to the cached provider result instead of failing the
-  whole call
-
-Apple-specific notes:
-
-- `detect()` / `detect_with_timeout(...)` must run on the main thread on Apple
-  targets because Core Location delegate delivery is run-loop driven
-- `request_permission()` now drives `requestWhenInUseAuthorization()` and
-  returns the updated typed permission state when the host responds
-- first-run command-line usage may return `PermissionRequired` until the user
-  grants location access
-- bundled Apple apps still need the usual location usage-description keys in
-  their Info.plist
+`detect_with_timeout` starts its budget on first poll. It covers backend setup,
+permission waits and position acquisition. Zero skips provider startup. As with
+other asynchronous operations, the executor and host event loop must run for the
+caller to observe timeout and cancellation. An in-flight synchronous OS call
+can finish before Rust regains control.
 
 The base crate remains system-first:
 
@@ -96,10 +46,13 @@ The base crate remains system-first:
 ## Offline IP fallback
 
 Enable `geo-ip-fallback` to try an offline city lookup after a missing device fix,
-backend failure, timeout, or invalid coordinates. Provide the IP address and a
+typed backend unavailability, or invalid coordinates. Provide the IP address and a
 local city pack to [rs-geoip](https://crates.io/crates/rs-geoip). The fallback
 helper returns the source and marks IP results as approximate. Permission denial
-and requests for permission are returned directly. No dataset or IP-discovery
+and unclassified platform errors return directly without consulting the IP resolver. A timeout also skips IP lookup because
+permission may still be pending when the deadline expires.
+The published `rs-geoip` 0.2 packed city database covers IPv4. Its resolver
+returns `Ok(None)` for IPv6; custom resolvers can supply IPv6 coverage. No dataset or IP-discovery
 service is required for the default system API.
 
 ```sh
@@ -155,7 +108,7 @@ permission handling, system fixes, IP matches, and misses. Run it on Linux with
 Runtime proof today is intentionally separated from compile coverage:
 
 - [proof-linux-docker.sh](./scripts/proof-linux-docker.sh) runs the real Linux/BSD backend
-  path against a fake GeoClue service on a real session D-Bus inside Docker
+  path against a fake GeoClue service on an isolated D-Bus configured as the system bus inside Docker
 - [wasm-browser-proof.sh](./scripts/wasm-browser-proof.sh) runs the real browser lane when
   `wasm-bindgen-test-runner` and a supported browser are available
 - [wasm-browser-proof-docker.sh](./scripts/wasm-browser-proof-docker.sh) runs the

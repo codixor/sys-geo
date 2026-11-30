@@ -37,8 +37,8 @@ async fn browser_request_permission_manual_prompt_flow() {
                 assert!((-90.0..=90.0).contains(&point.latitude));
                 assert!((-180.0..=180.0).contains(&point.longitude));
             }
-            Ok(None) => {}
-            Err(
+            Ok(None)
+            | Err(
                 SysGeoError::Timeout
                 | SysGeoError::InvalidCoordinates
                 | SysGeoError::PlatformFailure { .. },
@@ -50,12 +50,12 @@ async fn browser_request_permission_manual_prompt_flow() {
             assert!(
                 matches!(
                     follow_up,
-                    Err(SysGeoError::PermissionDenied) | Err(SysGeoError::Timeout) | Ok(None)
+                    Err(SysGeoError::PermissionDenied | SysGeoError::Timeout) | Ok(None)
                 ),
                 "unexpected denied follow-up detect result: {follow_up:?}",
             );
         }
-        PermissionStatus::Prompt | PermissionStatus::Unsupported => {
+        PermissionStatus::Prompt | PermissionStatus::Unknown | PermissionStatus::Unsupported => {
             panic!("manual prompt proof should not end in {requested:?}")
         }
     }

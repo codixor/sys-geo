@@ -10,7 +10,11 @@ fn geoclue_headless_or_server_sessions_skip_runtime_detection() {
             session_bus_hint: false,
         }
     ));
-    assert!(test_support::linux_should_skip_geoclue_runtime(
+}
+
+#[test]
+fn geoclue_desktop_does_not_require_a_session_bus() {
+    assert!(!test_support::linux_should_skip_geoclue_runtime(
         test_support::LinuxDesktopEnvironment {
             explicit_skip: false,
             flatpak_runtime: false,

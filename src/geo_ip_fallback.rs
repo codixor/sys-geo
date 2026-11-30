@@ -82,11 +82,11 @@ where
 /// Fallback is attempted for:
 /// - `Ok(None)`
 /// - [`SysGeoError::BackendUnavailable`]
-/// - [`SysGeoError::PlatformFailure`]
-/// - [`SysGeoError::Timeout`]
 /// - [`SysGeoError::InvalidCoordinates`]
 ///
-/// Explicit permission failures are preserved and do not trigger IP fallback.
+/// Permission errors, unclassified failures, and timeouts return to the caller.
+/// A deadline can expire while the host is still determining consent.
+/// The supplied packed city resolver supports IPv4. IPv6 returns `Ok(None)`.
 ///
 /// # Errors
 ///
@@ -100,18 +100,21 @@ pub fn apply_geo_ip_fallback<L>(
 where
     L: GeoIpLookup + ?Sized,
 {
-    match system_result {
-        Ok(Some(point)) => Ok(Some(system_fix(point))),
-        Ok(None) => lookup
-            .lookup_ip(ip)
-            .map(|fix| fix.map(map_geo_ip_fix))
-            .map_err(GeoIpFallbackError::from),
-        Err(system) if should_fallback_to_geo_ip(&system) => match lookup.lookup_ip(ip) {
-            Ok(fix) => Ok(fix.map(map_geo_ip_fix)),
-            Err(geo_ip) => Err(GeoIpFallbackError::Both { system, geo_ip }),
-        },
-        Err(system) => Err(GeoIpFallbackError::System(system)),
-    }
+    let system_error =
+        match system_result.and_then(|point| point.map(GeoPoint::validated).transpose()) {
+            Ok(Some(point)) => return Ok(Some(system_fix(point))),
+            Ok(None) => None,
+            Err(error) if should_fallback_to_geo_ip(&error) => Some(error),
+            Err(error) => return Err(GeoIpFallbackError::System(error)),
+        };
+
+    lookup
+        .lookup_ip(ip)
+        .and_then(|fix| fix.map(map_geo_ip_fix).transpose())
+        .map_err(|geo_ip| match system_error {
+            Some(system) => GeoIpFallbackError::Both { system, geo_ip },
+            None => GeoIpFallbackError::GeoIp(geo_ip),
+        })
 }
 
 /// Detects device geolocation first, then falls back to `rs-geoip` when the
@@ -136,6 +139,10 @@ where
 
 /// Timeout-aware variant of [`detect_with_geo_ip_fallback`].
 ///
+/// The deadline covers system acquisition. An eligible system result can then
+/// invoke the caller's synchronous [`GeoIpLookup`] outside that deadline.
+/// Expiry during the system stage returns [`SysGeoError::Timeout`] directly.
+///
 /// # Errors
 ///
 /// Returns a typed system error, `rs-geoip` error, or both when the system path
@@ -154,10 +161,7 @@ where
 fn should_fallback_to_geo_ip(error: &SysGeoError) -> bool {
     matches!(
         error,
-        SysGeoError::BackendUnavailable(_)
-            | SysGeoError::PlatformFailure { .. }
-            | SysGeoError::InvalidCoordinates
-            | SysGeoError::Timeout
+        SysGeoError::BackendUnavailable(_) | SysGeoError::InvalidCoordinates
     )
 }
 
@@ -171,17 +175,19 @@ fn system_fix(point: GeoPoint) -> GeoFix {
     }
 }
 
-fn map_geo_ip_fix(fix: rs_geoip::GeoFix) -> GeoFix {
-    GeoFix {
+fn map_geo_ip_fix(fix: rs_geoip::GeoFix) -> Result<GeoFix, rs_geoip::GeoIpError> {
+    Ok(GeoFix {
         point: GeoPoint {
             latitude: fix.point.latitude,
             longitude: fix.point.longitude,
-        },
+        }
+        .validated()
+        .map_err(|_| rs_geoip::GeoIpError::InvalidCoordinates)?,
         source: GeoFixSource::GeoIp(map_geo_ip_source(fix.source)),
         accuracy: GeoFixAccuracy::ApproximateIp,
         city_name: fix.city_name,
         country_code: fix.country_code,
-    }
+    })
 }
 
 fn map_geo_ip_source(source: rs_geoip::GeoSource) -> GeoIpSource {

@@ -50,7 +50,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         window.makeKeyAndVisible()
         self.window = window
 
-        DispatchQueue.main.async {
+        // The Rust proof blocks this worker while UIKit delivers Core Location callbacks.
+        DispatchQueue.global(qos: .userInitiated).async {
             runProof()
         }
     }
