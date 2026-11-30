@@ -73,4 +73,4 @@ jobs:
         with:
           workspaces: fuzz
           key: fuzz
-      - run: cargo +"$NIGHTLY" fuzz run fallback --sanitizer address -- -runs=2048 -max_len=3 -timeout=5 -rss_limit_mb=1024
+      - run: cargo +"$NIGHTLY" fuzz run --target x86_64-unknown-linux-gnu fallback --sanitizer address -- -runs=2048 -max_len=3 -timeout=5 -rss_limit_mb=1024

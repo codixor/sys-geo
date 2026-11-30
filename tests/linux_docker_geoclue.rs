@@ -24,10 +24,9 @@ fn linux_geoclue_backend_roundtrip_matches_golden() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let bus = SessionBus::spawn();
-    let _dbus_env = EnvVarGuard::set("DBUS_SESSION_BUS_ADDRESS", OsString::from(&bus.address));
-    let _desktop = EnvVarGuard::set("DISPLAY", OsString::from(":test"));
-    let _desktop_id =
-        EnvVarGuard::set("SYS_GEO_DESKTOP_ID", OsString::from("sys-geo-linux-docker"));
+    let _dbus_env = EnvVarGuard::set("DBUS_SESSION_BUS_ADDRESS", &bus.address);
+    let _desktop = EnvVarGuard::set("DISPLAY", ":test");
+    let _desktop_id = EnvVarGuard::set("SYS_GEO_DESKTOP_ID", "sys-geo-linux-docker");
 
     let state = Arc::new(Mutex::new(MockGeoClueState::default()));
     let _service = MockGeoClueService::serve(&bus.address, Arc::clone(&state));
@@ -87,11 +86,14 @@ struct MockGeoClueManager {
 
 #[interface(name = "org.freedesktop.GeoClue2.Manager")]
 impl MockGeoClueManager {
+    #[allow(clippy::unused_self, reason = "D-Bus interface method")]
     fn get_client(&self) -> OwnedObjectPath {
         CLIENT_PATH.try_into().expect("valid client object path")
     }
 
-    fn delete_client(&self, _client: OwnedObjectPath) {
+    #[allow(clippy::needless_pass_by_value, reason = "owned D-Bus method argument")]
+    fn delete_client(&self, client: OwnedObjectPath) {
+        assert_eq!(client.as_str(), CLIENT_PATH);
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -99,6 +101,7 @@ impl MockGeoClueManager {
     }
 
     #[zbus(property)]
+    #[allow(clippy::unused_self, reason = "D-Bus interface property")]
     fn available_accuracy_level(&self) -> u32 {
         8
     }
@@ -273,7 +276,7 @@ struct EnvVarGuard {
 }
 
 impl EnvVarGuard {
-    fn set(key: &'static str, value: OsString) -> Self {
+    fn set(key: &'static str, value: &str) -> Self {
         let previous = env::var_os(key);
         // SAFETY: This test serializes all environment mutation with `ENV_LOCK`
         // and does not spawn additional threads that read the environment.
@@ -284,7 +287,7 @@ impl EnvVarGuard {
             reason = "Rust 2024 requires explicit env mutation acknowledgement."
         )]
         unsafe {
-            env::set_var(key, &value);
+            env::set_var(key, value);
         }
 
         Self { key, previous }

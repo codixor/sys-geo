@@ -21,11 +21,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
     default_path = "/org/freedesktop/GeoClue2/Manager"
 )]
 trait GeoClueManager {
-    async fn get_client(&self) -> zbus::Result<OwnedObjectPath>;
-    async fn delete_client(&self, client: OwnedObjectPath) -> zbus::Result<()>;
+    fn get_client(&self) -> zbus::Result<OwnedObjectPath>;
+    fn delete_client(&self, client: OwnedObjectPath) -> zbus::Result<()>;
 
     #[zbus(property)]
-    async fn available_accuracy_level(&self) -> zbus::Result<u32>;
+    fn available_accuracy_level(&self) -> zbus::Result<u32>;
 }
 
 #[proxy(
@@ -33,23 +33,23 @@ trait GeoClueManager {
     default_service = "org.freedesktop.GeoClue2"
 )]
 trait GeoClueClient {
-    async fn start(&self) -> zbus::Result<()>;
-    async fn stop(&self) -> zbus::Result<()>;
+    fn start(&self) -> zbus::Result<()>;
+    fn stop(&self) -> zbus::Result<()>;
 
     #[zbus(property)]
-    async fn location(&self) -> zbus::Result<OwnedObjectPath>;
+    fn location(&self) -> zbus::Result<OwnedObjectPath>;
 
     #[zbus(property)]
-    async fn set_desktop_id(&self, desktop_id: &str) -> zbus::Result<()>;
+    fn set_desktop_id(&self, desktop_id: &str) -> zbus::Result<()>;
 
     #[zbus(property)]
-    async fn set_requested_accuracy_level(&self, accuracy_level: u32) -> zbus::Result<()>;
+    fn set_requested_accuracy_level(&self, accuracy_level: u32) -> zbus::Result<()>;
 
     #[zbus(property)]
-    async fn set_distance_threshold(&self, distance_threshold: u32) -> zbus::Result<()>;
+    fn set_distance_threshold(&self, distance_threshold: u32) -> zbus::Result<()>;
 
     #[zbus(property)]
-    async fn set_time_threshold(&self, time_threshold: u32) -> zbus::Result<()>;
+    fn set_time_threshold(&self, time_threshold: u32) -> zbus::Result<()>;
 }
 
 #[proxy(
@@ -58,10 +58,10 @@ trait GeoClueClient {
 )]
 trait GeoClueLocation {
     #[zbus(property)]
-    async fn latitude(&self) -> zbus::Result<f64>;
+    fn latitude(&self) -> zbus::Result<f64>;
 
     #[zbus(property)]
-    async fn longitude(&self) -> zbus::Result<f64>;
+    fn longitude(&self) -> zbus::Result<f64>;
 }
 
 pub(super) async fn detect(timeout: Option<Duration>) -> Result<Option<GeoPoint>, SysGeoError> {
@@ -121,7 +121,8 @@ pub(super) async fn detect(timeout: Option<Duration>) -> Result<Option<GeoPoint>
             return Err(SysGeoError::Timeout);
         }
 
-        connection.runtime().sleep(POLL_INTERVAL).await;
+        futures_timer::Delay::new(POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())))
+            .await;
     };
 
     let location = GeoClueLocationProxy::builder(&connection)
@@ -199,26 +200,22 @@ fn has_session_bus_hint() -> bool {
 fn xdg_runtime_session_bus_exists() -> bool {
     env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
-        .map(|value| Path::new(&value).join("bus").exists())
-        .unwrap_or(false)
+        .is_some_and(|value| Path::new(&value).join("bus").exists())
 }
 
 fn env_var_present(name: &str) -> bool {
-    env::var_os(name)
-        .filter(|value| !value.is_empty())
-        .is_some()
+    env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 
 fn env_var_truthy(name: &str) -> bool {
     env::var_os(name)
         .and_then(|value| value.into_string().ok())
-        .map(|value| {
+        .is_some_and(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes" | "on"
             )
         })
-        .unwrap_or(false)
 }
 
 fn desktop_id() -> String {
