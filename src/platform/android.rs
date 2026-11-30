@@ -384,8 +384,7 @@ fn latest_last_known_location(
     let manager = location_manager(env, context)?;
     require_location_enabled(env, context, &manager, sdk)?;
     let mut newest_fix = None;
-    let mut had_null = active_returned_null;
-    let mut had_location = false;
+    let mut last_reply_null = active_returned_null;
     for name in PROVIDERS {
         // Android 10 and earlier require fine access for the passive provider.
         if name == "passive" && !fine && sdk < 30 {
@@ -403,11 +402,10 @@ fn latest_last_known_location(
                 &[JValue::Object(&provider)],
             )?
             .l()?;
-        if location.is_null() {
-            had_null = true;
+        last_reply_null = location.is_null();
+        if last_reply_null {
             continue;
         }
-        had_location = true;
         let timestamp = env
             .call_method(
                 &location,
@@ -437,7 +435,7 @@ fn latest_last_known_location(
     }
     location_grant(env, context)?;
     require_location_enabled(env, context, &manager, sdk)?;
-    if had_null && !had_location {
+    if last_reply_null {
         // AppOps can silently reject a location read even when both the runtime
         // permission and global switch are enabled. Null alone is inconclusive.
         return Err(SysGeoError::platform_failure(

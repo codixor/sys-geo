@@ -21,17 +21,24 @@ public final class CancellationSignal {
         private CancellationSignal signal;
         private boolean revoked;
         private final ContentResolver resolver = new ContentResolver();
+        private final PackageManager permissions = new PackageManager();
         private boolean disableOnRead;
+        private boolean staleFirst;
+        private boolean staleOnly;
 
         public ContentResolver getContentResolver() { return resolver; }
         public Object getSystemService(String name) { return this; }
         public String getPackageName() { return "test.sysgeo"; }
-        public PackageManager getPackageManager() { return new PackageManager(); }
+        public PackageManager getPackageManager() { return permissions; }
+        public void removePackageGrant() { permissions.granted = false; }
         public boolean isLocationEnabled() { return resolver.locationMode != 0; }
         public void disableDuringRead() { disableOnRead = true; }
+        public void staleThenNull() { staleFirst = true; }
+        public void staleOnly() { staleOnly = true; }
 
         public Location getLastKnownLocation(String provider) {
             if (disableOnRead) resolver.locationMode = 0;
+            if (staleOnly || (staleFirst && provider.equals("fused"))) return new Location();
             return null;
         }
 

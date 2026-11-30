@@ -64,6 +64,7 @@ mod jvm {
                     "android/provider/Settings",
                     "android/provider/Settings$Secure",
                     "android/location/Location",
+                    "android/os/SystemClock",
                     "android/os/CancellationSignal",
                     "android/os/CancellationSignal$Revoked",
                     "android/os/CancellationSignal$Manager",
@@ -97,6 +98,58 @@ mod jvm {
         fn wake(self: Arc<Self>) {
             self.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    #[ignore = "requires a desktop JDK"]
+    fn android_jvm_host_keeps_global_context_and_manages_the_prompt() {
+        struct ReleaseContext;
+        impl Drop for ReleaseContext {
+            fn drop(&mut self) {
+                // SAFETY: the unique fixture host still owns the global reference.
+                unsafe {
+                    ndk_context::release_android_context();
+                }
+            }
+        }
+
+        // This is the only desktop fixture that initializes ndk-context. Its
+        // host-owned global reference outlives every JNI frame opened below.
+        with_manager(|env, manager| {
+            let context = env.new_global_ref(manager).unwrap();
+            // SAFETY: both handles are live, and this is the unique test host.
+            unsafe {
+                ndk_context::initialize_android_context(
+                    vm().get_raw().cast(),
+                    context.as_raw().cast(),
+                );
+            }
+            let _release = ReleaseContext;
+            assert_eq!(
+                pollster::block_on(permission_status()).unwrap(),
+                PermissionStatus::Granted
+            );
+            assert_eq!(
+                pollster::block_on(request_permission()).unwrap(),
+                PermissionStatus::Granted
+            );
+            env.call_method(
+                manager,
+                jni_str!("removePackageGrant"),
+                jni_sig!("()V"),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                pollster::block_on(permission_status()).unwrap(),
+                PermissionStatus::Unknown
+            );
+            assert!(matches!(
+                pollster::block_on(request_permission()),
+                Err(SysGeoError::HostManagedPermission)
+            ));
+            assert!(env.is_same_object(manager, &context).unwrap());
+        });
     }
 
     #[test]
@@ -219,5 +272,26 @@ mod jvm {
                 });
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a desktop JDK"]
+    fn android_jvm_later_null_cannot_borrow_consent_from_a_stale_fix() {
+        with_manager(|env, context| {
+            env.call_method(context, jni_str!("staleThenNull"), jni_sig!("()V"), &[])
+                .unwrap();
+            let error = latest_last_known_location(env, context, 28, false).unwrap_err();
+            assert!(matches!(
+                error.classify(env),
+                SysGeoError::PlatformFailure { .. }
+            ));
+            env.call_method(context, jni_str!("staleOnly"), jni_sig!("()V"), &[])
+                .unwrap();
+            assert!(
+                latest_last_known_location(env, context, 28, false)
+                    .unwrap()
+                    .is_none()
+            );
+        });
     }
 }
