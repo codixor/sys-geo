@@ -1,0 +1,76 @@
+name: Checks
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: rustc --version && cargo fmt --all --check && cargo fmt --manifest-path fuzz/Cargo.toml --check
+      - run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - run: cargo test --locked --no-default-features
+      - run: cargo test --locked --all-features
+      - run: cargo doc --locked --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+      - run: cargo package --locked
+  platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, target: x86_64-pc-windows-msvc}
+          - {os: macos-latest, target: aarch64-apple-darwin}
+          - {os: macos-latest, target: aarch64-apple-ios}
+          - {os: ubuntu-24.04, target: wasm32-unknown-unknown}
+          - {os: ubuntu-24.04, target: aarch64-linux-android}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ matrix.target }}
+      - if: matrix.target == 'aarch64-linux-android'
+        run: |
+          ndk_bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CC_aarch64_linux_android=$ndk_bin/aarch64-linux-android30-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$ndk_bin/aarch64-linux-android30-clang++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$ndk_bin/llvm-ar" >> "$GITHUB_ENV"
+      - run: cargo check --locked --target ${{ matrix.target }} --all-features --tests --examples
+      - if: matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-apple-darwin'
+        run: cargo test --locked --all-features --lib --test geo_ip_fallback --test geo_ip_fallback_matrix
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c
+        with:
+          tool: cargo-deny@0.22.0
+      - run: cargo deny --locked --all-features check
+      - run: cargo deny --manifest-path fuzz/Cargo.toml --locked --config deny.toml check
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      NIGHTLY: nightly-2026-11-13
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c
+        with:
+          tool: cargo-fuzz@0.13.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: fuzz
+          key: fuzz
+      - run: cargo +"$NIGHTLY" fuzz run fallback --sanitizer address -- -runs=2048 -max_len=3 -timeout=5 -rss_limit_mb=1024

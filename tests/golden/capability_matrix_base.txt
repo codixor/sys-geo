@@ -1,0 +1,8 @@
+base.detect=Result<Option<GeoPoint>, SysGeoError>
+base.detect_with_timeout=Result<Option<GeoPoint>, SysGeoError>
+base.detect_tuple=Result<Option<(f64, f64)>, SysGeoError>
+base.permission_status=Result<PermissionStatus, SysGeoError>
+base.request_permission=Result<PermissionStatus, SysGeoError>
+geo_point.as_tuple=(12.5, -45.25)
+permission_status.variants=Granted|Denied|Prompt|Unsupported
+feature.geo_ip_fallback=false

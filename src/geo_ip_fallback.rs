@@ -1,0 +1,193 @@
+use crate::{GeoPoint, SysGeoError, detect, detect_with_timeout};
+use std::{net::IpAddr, time::Duration};
+use thiserror::Error;
+
+/// Distinguishes how a returned location fix was produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeoFixSource {
+    System,
+    GeoIp(GeoIpSource),
+}
+
+/// Identifies the `rs-geoip` runtime path used for fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeoIpSource {
+    PackedLz4,
+    PackedPaged,
+    PackedPagedMmap,
+}
+
+/// Describes how precise a returned fix should be interpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeoFixAccuracy {
+    Device,
+    ApproximateIp,
+}
+
+/// Richer result surface for explicit system-then-IP fallback flows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeoFix {
+    pub point: GeoPoint,
+    pub source: GeoFixSource,
+    pub accuracy: GeoFixAccuracy,
+    pub city_name: Option<String>,
+    pub country_code: Option<String>,
+}
+
+/// Error surface for opt-in `rs-geoip` fallback helpers.
+#[derive(Debug, Error)]
+pub enum GeoIpFallbackError {
+    #[error(transparent)]
+    System(#[from] SysGeoError),
+    #[error(transparent)]
+    GeoIp(#[from] rs_geoip::GeoIpError),
+    #[error("system geolocation failed: {system}; rs-geoip fallback also failed: {geo_ip}")]
+    Both {
+        system: SysGeoError,
+        geo_ip: rs_geoip::GeoIpError,
+    },
+}
+
+/// Minimal trait boundary for `rs-geoip` fallback lookups.
+pub trait GeoIpLookup {
+    /// Resolves the supplied IP address through an approximate `rs-geoip` source.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying `rs-geoip` error when the approximate lookup
+    /// cannot be completed.
+    fn lookup_ip(&self, ip: IpAddr) -> Result<Option<rs_geoip::GeoFix>, rs_geoip::GeoIpError>;
+}
+
+impl GeoIpLookup for rs_geoip::GeoIpResolver {
+    fn lookup_ip(&self, ip: IpAddr) -> Result<Option<rs_geoip::GeoFix>, rs_geoip::GeoIpError> {
+        self.lookup_ip(ip)
+    }
+}
+
+impl<T> GeoIpLookup for &T
+where
+    T: GeoIpLookup + ?Sized,
+{
+    fn lookup_ip(&self, ip: IpAddr) -> Result<Option<rs_geoip::GeoFix>, rs_geoip::GeoIpError> {
+        (**self).lookup_ip(ip)
+    }
+}
+
+/// Applies `rs-geoip` fallback to an existing system geolocation result.
+///
+/// This keeps the base [`crate::detect`] API untouched while letting callers
+/// opt in to approximate IP fallback explicitly.
+///
+/// Fallback is attempted for:
+/// - `Ok(None)`
+/// - [`SysGeoError::BackendUnavailable`]
+/// - [`SysGeoError::PlatformFailure`]
+/// - [`SysGeoError::Timeout`]
+/// - [`SysGeoError::InvalidCoordinates`]
+///
+/// Explicit permission failures are preserved and do not trigger IP fallback.
+///
+/// # Errors
+///
+/// Returns a typed system error, `rs-geoip` error, or both when the system path
+/// fails and the fallback path also fails.
+pub fn apply_geo_ip_fallback<L>(
+    system_result: Result<Option<GeoPoint>, SysGeoError>,
+    ip: IpAddr,
+    lookup: &L,
+) -> Result<Option<GeoFix>, GeoIpFallbackError>
+where
+    L: GeoIpLookup + ?Sized,
+{
+    match system_result {
+        Ok(Some(point)) => Ok(Some(system_fix(point))),
+        Ok(None) => lookup
+            .lookup_ip(ip)
+            .map(|fix| fix.map(map_geo_ip_fix))
+            .map_err(GeoIpFallbackError::from),
+        Err(system) if should_fallback_to_geo_ip(&system) => match lookup.lookup_ip(ip) {
+            Ok(fix) => Ok(fix.map(map_geo_ip_fix)),
+            Err(geo_ip) => Err(GeoIpFallbackError::Both { system, geo_ip }),
+        },
+        Err(system) => Err(GeoIpFallbackError::System(system)),
+    }
+}
+
+/// Detects device geolocation first, then falls back to `rs-geoip` when the
+/// system path is unavailable or returns no fix.
+///
+/// The caller supplies the current [`IpAddr`]; `sys-geo` does not perform its
+/// own network-based public-IP discovery.
+///
+/// # Errors
+///
+/// Returns a typed system error, `rs-geoip` error, or both when the system path
+/// fails and the fallback path also fails.
+pub async fn detect_with_geo_ip_fallback<L>(
+    ip: IpAddr,
+    lookup: &L,
+) -> Result<Option<GeoFix>, GeoIpFallbackError>
+where
+    L: GeoIpLookup + ?Sized,
+{
+    apply_geo_ip_fallback(detect().await, ip, lookup)
+}
+
+/// Timeout-aware variant of [`detect_with_geo_ip_fallback`].
+///
+/// # Errors
+///
+/// Returns a typed system error, `rs-geoip` error, or both when the system path
+/// fails and the fallback path also fails.
+pub async fn detect_with_timeout_and_geo_ip_fallback<L>(
+    timeout: Duration,
+    ip: IpAddr,
+    lookup: &L,
+) -> Result<Option<GeoFix>, GeoIpFallbackError>
+where
+    L: GeoIpLookup + ?Sized,
+{
+    apply_geo_ip_fallback(detect_with_timeout(timeout).await, ip, lookup)
+}
+
+fn should_fallback_to_geo_ip(error: &SysGeoError) -> bool {
+    matches!(
+        error,
+        SysGeoError::BackendUnavailable(_)
+            | SysGeoError::PlatformFailure { .. }
+            | SysGeoError::InvalidCoordinates
+            | SysGeoError::Timeout
+    )
+}
+
+fn system_fix(point: GeoPoint) -> GeoFix {
+    GeoFix {
+        point,
+        source: GeoFixSource::System,
+        accuracy: GeoFixAccuracy::Device,
+        city_name: None,
+        country_code: None,
+    }
+}
+
+fn map_geo_ip_fix(fix: rs_geoip::GeoFix) -> GeoFix {
+    GeoFix {
+        point: GeoPoint {
+            latitude: fix.point.latitude,
+            longitude: fix.point.longitude,
+        },
+        source: GeoFixSource::GeoIp(map_geo_ip_source(fix.source)),
+        accuracy: GeoFixAccuracy::ApproximateIp,
+        city_name: fix.city_name,
+        country_code: fix.country_code,
+    }
+}
+
+fn map_geo_ip_source(source: rs_geoip::GeoSource) -> GeoIpSource {
+    match source {
+        rs_geoip::GeoSource::PackedLz4 => GeoIpSource::PackedLz4,
+        rs_geoip::GeoSource::PackedPaged => GeoIpSource::PackedPaged,
+        rs_geoip::GeoSource::PackedPagedMmap => GeoIpSource::PackedPagedMmap,
+    }
+}

@@ -1,0 +1,9 @@
+permission_status=Prompt
+detect=(37.7749, -122.4194)
+desktop_id=sys-geo-linux-docker
+requested_accuracy_level=8
+distance_threshold=0
+time_threshold=0
+started=true
+stopped=true
+deleted=true

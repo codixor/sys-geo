@@ -1,0 +1,95 @@
+[package]
+name = "sys-geo"
+description = "Pure-Rust cross-platform system geolocation"
+readme = "README.md"
+repository = "https://github.com/codixor/sys-geo"
+keywords = ["geo", "geolocation", "location", "latitude", "longitude"]
+categories = ["os", "api-bindings"]
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+include = ["/src/**", "/tests/**", "/examples/**", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE-*"]
+
+[features]
+default = []
+geo-ip-fallback = ["dep:rs-geoip"]
+
+[dependencies]
+cfg-if = "1.0.5"
+thiserror = "2.0.21"
+rs-geoip = { version = "0.2.0", default-features = false, features = ["city"], optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))'.dependencies]
+zbus = "6.6.0"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101.0", features = ["Devices_Geolocation", "Foundation"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSDate", "NSError", "NSObject", "NSObjCRuntime", "NSRunLoop", "NSString", "NSThread"] }
+objc2-core-location = { version = "0.3.2", default-features = false, features = ["std", "CLError", "CLLocation", "CLLocationManager", "CLLocationManagerDelegate"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22.4"
+ndk-context = "0.1.1"
+
+[target.'cfg(target_os = "android")'.dev-dependencies]
+android-activity = { version = "0.6.1", features = [ "native-activity" ] }
+android_logger = "0.15.1"
+log = "0.4.35"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
+web-sys = { version = "0.3.107", features = [
+    "Geolocation",
+    "Navigator",
+    "PermissionDescriptor",
+    "PermissionName",
+    "PermissionState",
+    "PermissionStatus",
+    "Permissions",
+    "PositionOptions",
+    "Window",
+] }
+
+[dev-dependencies]
+pollster = "1.0.3"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3.80"
+
+[[example]]
+name = "geo_ip_fallback"
+path = "examples/geo_ip_fallback.rs"
+required-features = ["geo-ip-fallback"]
+
+[[example]]
+name = "android_geo_proof"
+crate-type = [ "cdylib" ]
+
+[package.metadata.android]
+build_targets = [ "aarch64-linux-android" ]
+uses_permission = [
+    { name = "android.permission.ACCESS_COARSE_LOCATION" },
+    { name = "android.permission.ACCESS_FINE_LOCATION" },
+]
+
+[package.metadata.android.sdk]
+min_sdk_version = 30
+target_sdk_version = 35
+
+[package.metadata.android.application]
+label = "sys-geo proof"
+debuggable = true
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

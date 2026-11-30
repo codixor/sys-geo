@@ -1,0 +1,21 @@
+[package]
+name = "sys-geo-ios-proof-rustlib"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+pollster = "1.0.3"
+sys-geo = { path = "../.." }
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
+
+[workspace]

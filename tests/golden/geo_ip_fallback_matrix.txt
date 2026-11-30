@@ -1,0 +1,39 @@
+case=system_success
+lookup_calls=0
+outcome=Ok(Some(point=(37.7749,-122.4194), source=System, accuracy=Device, city=None, country=None))
+
+case=system_missing
+lookup_calls=1
+outcome=Ok(Some(point=(34.4000,132.4500), source=GeoIp(PackedPagedMmap), accuracy=ApproximateIp, city=Hiroshima, country=JP))
+
+case=backend_unavailable
+lookup_calls=1
+outcome=Ok(Some(point=(34.4000,132.4500), source=GeoIp(PackedPagedMmap), accuracy=ApproximateIp, city=Hiroshima, country=JP))
+
+case=platform_failure
+lookup_calls=1
+outcome=Ok(Some(point=(34.4000,132.4500), source=GeoIp(PackedPagedMmap), accuracy=ApproximateIp, city=Hiroshima, country=JP))
+
+case=invalid_coordinates
+lookup_calls=1
+outcome=Ok(Some(point=(34.4000,132.4500), source=GeoIp(PackedPagedMmap), accuracy=ApproximateIp, city=Hiroshima, country=JP))
+
+case=timeout
+lookup_calls=1
+outcome=Ok(Some(point=(34.4000,132.4500), source=GeoIp(PackedPagedMmap), accuracy=ApproximateIp, city=Hiroshima, country=JP))
+
+case=permission_denied
+lookup_calls=0
+outcome=Err(System(PermissionDenied))
+
+case=permission_required
+lookup_calls=0
+outcome=Err(System(PermissionRequired))
+
+case=fallback_none
+lookup_calls=1
+outcome=Ok(None)
+
+case=both_fail
+lookup_calls=1
+outcome=Err(Both(system=BackendUnavailable(no system backend), geo_ip=InvalidCoordinates))

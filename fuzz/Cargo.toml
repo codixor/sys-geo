@@ -1,0 +1,22 @@
+[package]
+name = "sys-geo-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+rs-geoip = { version = "0.2.0", default-features = false, features = ["city"] }
+sys-geo = { path = "..", features = ["geo-ip-fallback"] }
+
+[[bin]]
+name = "fallback"
+path = "fuzz_targets/fallback.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
