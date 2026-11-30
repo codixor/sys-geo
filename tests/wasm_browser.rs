@@ -67,7 +67,7 @@ async fn watch_handles_completion_registration_failure_and_late_delivery() {
         let result = detect_with_timeout(Duration::from_secs(1)).await;
         match mode {
             StubMode::Granted => {
-                assert_eq!(result.unwrap().unwrap().as_tuple(), (25.2048, 55.2708))
+                assert_eq!(result.unwrap().unwrap().as_tuple(), (25.2048, 55.2708));
             }
             _ => assert!(matches!(result, Err(SysGeoError::PermissionDenied))),
         }

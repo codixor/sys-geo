@@ -98,7 +98,7 @@ async fn request_position(timeout: Option<Duration>) -> Result<wasm_bindgen::JsV
                 provider: &geolocation,
                 id,
                 settle: resolve,
-            })
+            });
         }
         Err(err) => {
             let _ = reject.call1(&JsValue::UNDEFINED, &err);

@@ -43,6 +43,23 @@ fn validates_accuracy_on_synthetic_core_location_fixes() {
 }
 
 #[test]
+fn selects_the_authorization_query_available_at_runtime() {
+    let legacy = authorization_status_for_runtime(
+        false,
+        || panic!("sent an unavailable instance selector"),
+        || CLAuthorizationStatus::Denied,
+    );
+    assert_eq!(legacy, CLAuthorizationStatus::Denied);
+
+    let modern = authorization_status_for_runtime(
+        true,
+        || CLAuthorizationStatus::AuthorizedWhenInUse,
+        || panic!("used the legacy class selector on a modern runtime"),
+    );
+    assert_eq!(modern, CLAuthorizationStatus::AuthorizedWhenInUse);
+}
+
+#[test]
 fn unknown_authorization_fails_closed() {
     let unknown = map_permission_status(CLAuthorizationStatus(999));
     assert_eq!(unknown, PermissionStatus::Unknown);

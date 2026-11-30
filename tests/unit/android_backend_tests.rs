@@ -35,13 +35,16 @@ mod jvm {
                 || "javac".into(),
                 |home| std::path::PathBuf::from(home).join("bin/javac.exe"),
             );
-            let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/android-jvm/CancellationSignal.java");
+            let sources = fs::read_dir(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/android-jvm"),
+            )
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
             assert!(
                 Command::new(javac)
                     .arg("-d")
                     .arg(out.path())
-                    .arg(source)
+                    .args(sources)
                     .status()
                     .unwrap()
                     .success()
@@ -56,14 +59,16 @@ mod jvm {
             vm.attach_current_thread(|env| {
                 let loader = JClassLoader::get_system_class_loader(env)?;
                 for name in [
-                    "CancellationSignal",
-                    "CancellationSignal$Revoked",
-                    "CancellationSignal$Fix",
-                    "CancellationSignal$Manager",
+                    "android/content/ContentResolver",
+                    "android/content/pm/PackageManager",
+                    "android/provider/Settings",
+                    "android/provider/Settings$Secure",
+                    "android/location/Location",
+                    "android/os/CancellationSignal",
+                    "android/os/CancellationSignal$Revoked",
+                    "android/os/CancellationSignal$Manager",
                 ] {
-                    let bytes =
-                        fs::read(out.path().join("android/os").join(format!("{name}.class")))
-                            .unwrap();
+                    let bytes = fs::read(out.path().join(format!("{name}.class"))).unwrap();
                     env.define_class(None::<&jni::strings::JNIStr>, &loader, &bytes)?;
                 }
                 Ok::<_, JniError>(())
@@ -165,5 +170,54 @@ mod jvm {
                 SysGeoError::PlatformFailure { .. }
             ));
         });
+    }
+
+    #[test]
+    #[ignore = "requires a desktop JDK"]
+    fn android_jvm_null_replies_and_revoked_location_switch_stop_fallback() {
+        for sdk in [27, 28] {
+            for disable in [false, true] {
+                with_manager(|env, context| {
+                    if disable {
+                        env.call_method(
+                            context,
+                            jni_str!("disableDuringRead"),
+                            jni_sig!("()V"),
+                            &[],
+                        )
+                        .unwrap();
+                    }
+                    let error = latest_last_known_location(env, context, sdk, false)
+                        .unwrap_err()
+                        .classify(env);
+                    if disable {
+                        assert!(matches!(error, SysGeoError::PermissionDenied));
+                    } else {
+                        assert!(matches!(error, SysGeoError::PlatformFailure { .. }));
+                    }
+                    #[cfg(feature = "geo-ip-fallback")]
+                    {
+                        struct UnexpectedLookup;
+                        impl crate::GeoIpLookup for UnexpectedLookup {
+                            fn lookup_ip(
+                                &self,
+                                _: std::net::IpAddr,
+                            ) -> Result<Option<rs_geoip::GeoFix>, rs_geoip::GeoIpError>
+                            {
+                                panic!("Android refused or ambiguous read reached the IP resolver")
+                            }
+                        }
+                        assert!(matches!(
+                            crate::apply_geo_ip_fallback(
+                                Err(error),
+                                [192, 0, 2, 1].into(),
+                                &UnexpectedLookup
+                            ),
+                            Err(crate::GeoIpFallbackError::System(_))
+                        ));
+                    }
+                });
+            }
+        }
     }
 }

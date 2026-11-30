@@ -70,8 +70,10 @@ async fn wait_for_operation<T: RuntimeType + 'static>(
 ) -> Result<T, SysGeoError> {
     let guard = CancelOnDrop(&operation);
     let result = operation.clone().await;
-    // A completed operation has no outstanding native work.
-    std::mem::forget(guard);
+    // Errors while registering or inspecting the operation may leave it running.
+    if result.is_ok() {
+        std::mem::forget(guard);
+    }
     result.map_err(map_windows_error)
 }
 

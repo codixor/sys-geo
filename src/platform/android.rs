@@ -48,11 +48,14 @@ type Fix = Result<Option<GeoPoint>, SysGeoError>;
 pub(super) async fn detect(timeout: Option<Duration>) -> Fix {
     // Each JNI frame closes before an await. Only owned global references
     // survive while Android is acquiring the fix.
+    let mut active_returned_null = false;
     if timeout.is_some()
         && let Some(mut request) = with_android_context(|env, context| {
             let fine = location_grant(env, context)?;
-            let manager = enabled_location_manager(env, context)?;
-            if sdk_int(env)? >= CURRENT_LOCATION_MIN_API {
+            let manager = location_manager(env, context)?;
+            let sdk = sdk_int(env)?;
+            require_location_enabled(env, context, &manager, sdk)?;
+            if sdk >= CURRENT_LOCATION_MIN_API {
                 for name in PROVIDERS {
                     if name != "passive" && provider_enabled(env, &manager, name, fine)? {
                         return start_current_location(env, &manager, name).map(Some);
@@ -69,17 +72,11 @@ pub(super) async fn detect(timeout: Option<Duration>) -> Fix {
         if let Some(point) = result? {
             return Ok(Some(point));
         }
+        active_returned_null = true;
     }
     with_android_context(|env, context| {
-        let fine = location_grant(env, context)?;
-        let manager = enabled_location_manager(env, context)?;
-        let fix = latest_last_known_location(env, &manager, fine)?;
-        // Android may deliver null instead of a fix after access is withdrawn.
-        // Recheck before a missing fix is eligible for IP fallback.
-        if fix.is_none() {
-            location_grant(env, context)?;
-        }
-        Ok(fix)
+        let sdk = sdk_int(env)?;
+        latest_last_known_location(env, context, sdk, active_returned_null)
     })
 }
 
@@ -204,7 +201,7 @@ fn sdk_int(env: &mut Env<'_>) -> AndroidResult<i32> {
         .i()?)
 }
 
-fn enabled_location_manager<'local>(
+fn location_manager<'local>(
     env: &mut Env<'local>,
     context: &JObject<'_>,
 ) -> AndroidResult<JObject<'local>> {
@@ -222,19 +219,43 @@ fn enabled_location_manager<'local>(
             SysGeoError::BackendUnavailable("Android location service is unavailable").into(),
         );
     }
-    if sdk_int(env)? >= 28
-        && !env
+    Ok(manager)
+}
+
+fn require_location_enabled(
+    env: &mut Env<'_>,
+    context: &JObject<'_>,
+    manager: &JObject<'_>,
+    sdk: i32,
+) -> AndroidResult<()> {
+    let enabled = if sdk >= 28 {
+        env.call_method(manager, jni_str!("isLocationEnabled"), jni_sig!("()Z"), &[])?
+            .z()?
+    } else {
+        let resolver = env
             .call_method(
-                &manager,
-                jni_str!("isLocationEnabled"),
-                jni_sig!("()Z"),
+                context,
+                jni_str!("getContentResolver"),
+                jni_sig!("()Landroid/content/ContentResolver;"),
                 &[],
             )?
-            .z()?
-    {
+            .l()?;
+        let setting = env.new_string("location_mode")?;
+        // The overload without a default propagates a missing/invalid setting
+        // as an ambiguous failure. LOCATION_MODE_OFF is zero.
+        env.call_static_method(
+            jni_str!("android/provider/Settings$Secure"),
+            jni_str!("getInt"),
+            jni_sig!("(Landroid/content/ContentResolver;Ljava/lang/String;)I"),
+            &[JValue::Object(&resolver), JValue::Object(&setting)],
+        )?
+        .i()?
+            != 0
+    };
+    if !enabled {
         return Err(SysGeoError::PermissionDenied.into());
     }
-    Ok(manager)
+    Ok(())
 }
 
 fn provider_enabled(
@@ -322,7 +343,9 @@ fn location_consumer(env: &mut Env<'_>) -> AndroidResult<(DynamicProxy, oneshot:
     // The proxy library checks then loads its Java bindings on first use.
     // Two concurrent first requests must not define its handler class twice.
     static BUILD_PROXY: Mutex<()> = Mutex::new(());
-    let _building = BUILD_PROXY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _building = BUILD_PROXY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (sender, result) = oneshot::channel();
     let sender = Mutex::new(Some(sender));
     let consumer = DynamicProxy::build(
@@ -353,26 +376,38 @@ fn location_consumer(env: &mut Env<'_>) -> AndroidResult<(DynamicProxy, oneshot:
 
 fn latest_last_known_location(
     env: &mut Env<'_>,
-    manager: &JObject<'_>,
-    fine: bool,
+    context: &JObject<'_>,
+    sdk: i32,
+    active_returned_null: bool,
 ) -> AndroidResult<Option<GeoPoint>> {
+    let fine = location_grant(env, context)?;
+    let manager = location_manager(env, context)?;
+    require_location_enabled(env, context, &manager, sdk)?;
     let mut newest_fix = None;
+    let mut had_null = active_returned_null;
+    let mut had_location = false;
     for name in PROVIDERS {
-        if !provider_enabled(env, manager, name, fine)? {
+        // Android 10 and earlier require fine access for the passive provider.
+        if name == "passive" && !fine && sdk < 30 {
+            continue;
+        }
+        if !provider_enabled(env, &manager, name, fine)? {
             continue;
         }
         let provider = env.new_string(name)?;
         let location = env
             .call_method(
-                manager,
+                &manager,
                 jni_str!("getLastKnownLocation"),
                 jni_sig!("(Ljava/lang/String;)Landroid/location/Location;"),
                 &[JValue::Object(&provider)],
             )?
             .l()?;
         if location.is_null() {
+            had_null = true;
             continue;
         }
+        had_location = true;
         let timestamp = env
             .call_method(
                 &location,
@@ -397,7 +432,21 @@ fn latest_last_known_location(
             newest_fix = Some((timestamp, point_from_location(env, &location)?));
         }
     }
-    Ok(newest_fix.map(|(_, point)| point))
+    if let Some((_, point)) = newest_fix {
+        return Ok(Some(point));
+    }
+    location_grant(env, context)?;
+    require_location_enabled(env, context, &manager, sdk)?;
+    if had_null && !had_location {
+        // AppOps can silently reject a location read even when both the runtime
+        // permission and global switch are enabled. Null alone is inconclusive.
+        return Err(SysGeoError::platform_failure(
+            ANDROID_BACKEND,
+            "no location returned; access for this operation could not be verified",
+        )
+        .into());
+    }
+    Ok(None)
 }
 
 fn cache_is_fresh(timestamp: i64, now: i64) -> bool {

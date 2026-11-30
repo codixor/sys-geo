@@ -271,13 +271,25 @@ pub(super) async fn request_permission() -> Result<PermissionStatus, SysGeoError
 }
 
 fn current_permission(manager: &CLLocationManager) -> PermissionStatus {
-    let status = if manager.respondsToSelector(sel!(authorizationStatus)) {
+    let status = authorization_status_for_runtime(
+        manager.respondsToSelector(sel!(authorizationStatus)),
         // SAFETY: The instance selector exists on this runtime (iOS 14 / macOS 11 onward).
-        unsafe { manager.authorizationStatus() }
-    } else {
-        class_authorization_status()
-    };
+        || unsafe { manager.authorizationStatus() },
+        class_authorization_status,
+    );
     map_permission_status(status)
+}
+
+fn authorization_status_for_runtime(
+    has_instance_selector: bool,
+    instance_status: impl FnOnce() -> CLAuthorizationStatus,
+    class_status: impl FnOnce() -> CLAuthorizationStatus,
+) -> CLAuthorizationStatus {
+    if has_instance_selector {
+        instance_status()
+    } else {
+        class_status()
+    }
 }
 
 #[allow(deprecated)]
