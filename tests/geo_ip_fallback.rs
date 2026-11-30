@@ -1,5 +1,8 @@
 #![cfg(feature = "geo-ip-fallback")]
 
+#[path = "support/city_pack.rs"]
+mod city_pack;
+
 use rs_geoip::{AccuracyKind, GeoFix as GeoIpFix, GeoIpError, GeoPoint as GeoIpPoint, GeoSource};
 use std::{
     cell::{Cell, RefCell},
@@ -154,27 +157,7 @@ fn sample_geo_ip_fix() -> GeoIpFix {
 
 #[test]
 fn offline_city_pack_drives_the_published_resolver() {
-    use rs_geoip::ip_city_pack::{
-        PACKED_IP_CITY_DB_VERSION, PackedCityRecord, PackedIpCityDb, PackedRangeRecord,
-    };
-    let db = PackedIpCityDb {
-        version: PACKED_IP_CITY_DB_VERSION,
-        city_count: 1,
-        range_count: 1,
-        cities: vec![PackedCityRecord {
-            city_name: "Fixture City".into(),
-            country_code: "ZZ".into(),
-            latitude: 42.0,
-            longitude: -6.0,
-        }],
-        ranges: vec![PackedRangeRecord {
-            ip_range_start: u32::from(Ipv4Addr::new(192, 0, 2, 0)),
-            ip_range_end: u32::from(Ipv4Addr::new(192, 0, 2, 255)),
-            city_id: 0,
-        }],
-    };
-    let resolver =
-        rs_geoip::GeoIpResolver::from_flat_packed_bytes(&db.encode_lz4().unwrap()).unwrap();
+    let resolver = city_pack::resolver();
     let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
     let fix = apply_geo_ip_fallback(Ok(None), ip, &resolver)
         .unwrap()
@@ -192,4 +175,64 @@ fn offline_city_pack_drives_the_published_resolver() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn unclassified_native_failure_never_consults_the_ip_resolver() {
+    let provider = Err(SysGeoError::PlatformFailure {
+        backend: "fixture",
+        message: "unclassified native error".into(),
+    });
+    assert!(matches!(
+        apply_geo_ip_fallback(provider, SAMPLE_IP, &PanicLookup),
+        Err(GeoIpFallbackError::System(
+            SysGeoError::PlatformFailure { .. }
+        ))
+    ));
+}
+
+#[test]
+fn invalid_input_and_resolver_points_are_checked_at_the_public_boundary() {
+    for (latitude, longitude) in [
+        (f64::NAN, 0.0),
+        (0.0, f64::INFINITY),
+        (-91.0, 0.0),
+        (0.0, 181.0),
+    ] {
+        let point = GeoPoint {
+            latitude,
+            longitude,
+        };
+        let mut invalid = sample_geo_ip_fix();
+        invalid.point = GeoIpPoint {
+            latitude,
+            longitude,
+        };
+        let lookup = StubLookup::from_result(Ok(Some(invalid)));
+        assert!(matches!(
+            apply_geo_ip_fallback(Ok(Some(point)), SAMPLE_IP, &lookup),
+            Err(GeoIpFallbackError::Both {
+                system: SysGeoError::InvalidCoordinates,
+                geo_ip: GeoIpError::InvalidCoordinates
+            })
+        ));
+        assert_eq!(lookup.calls(), 1);
+    }
+}
+
+#[test]
+fn valid_coordinate_boundaries_stay_device_fixes() {
+    for (latitude, longitude) in [(-90.0, -180.0), (90.0, 180.0)] {
+        let point = GeoPoint {
+            latitude,
+            longitude,
+        };
+        assert_eq!(
+            apply_geo_ip_fallback(Ok(Some(point)), SAMPLE_IP, &PanicLookup)
+                .unwrap()
+                .unwrap()
+                .point,
+            point
+        );
+    }
 }

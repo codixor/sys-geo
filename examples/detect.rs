@@ -1,7 +1,9 @@
+mod support;
+
 use sys_geo::detect;
 
 fn main() {
-    match pollster::block_on(detect()) {
+    match support::block_on(detect()) {
         Ok(Some(point)) => {
             println!("{} {}", point.latitude, point.longitude);
         }

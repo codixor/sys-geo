@@ -1,0 +1,169 @@
+use super::{MAX_CACHE_AGE_NANOS, cache_is_fresh};
+
+#[test]
+fn bounds_cache_age_using_monotonic_nanoseconds() {
+    let now = MAX_CACHE_AGE_NANOS * 2;
+    assert!(cache_is_fresh(now, now));
+    assert!(cache_is_fresh(now - MAX_CACHE_AGE_NANOS, now));
+    assert!(!cache_is_fresh(now - MAX_CACHE_AGE_NANOS - 1, now));
+    assert!(!cache_is_fresh(now + 1, now));
+    assert!(!cache_is_fresh(0, now));
+    assert!(!cache_is_fresh(i64::MIN, i64::MAX));
+}
+
+#[cfg(windows)]
+mod jvm {
+    use super::super::*;
+    use jni::{InitArgsBuilder, objects::JClassLoader};
+    use std::{
+        fs,
+        future::Future,
+        pin::Pin,
+        process::Command,
+        sync::{
+            Arc, OnceLock,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Wake},
+    };
+
+    fn vm() -> &'static JavaVM {
+        static VM: OnceLock<JavaVM> = OnceLock::new();
+        VM.get_or_init(|| {
+            let out = tempfile::tempdir().unwrap();
+            let javac = std::env::var_os("JAVA_HOME").map_or_else(
+                || "javac".into(),
+                |home| std::path::PathBuf::from(home).join("bin/javac.exe"),
+            );
+            let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/android-jvm/CancellationSignal.java");
+            assert!(
+                Command::new(javac)
+                    .arg("-d")
+                    .arg(out.path())
+                    .arg(source)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let vm = JavaVM::new(
+                InitArgsBuilder::new()
+                    .option("-Xcheck:jni")
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+            vm.attach_current_thread(|env| {
+                let loader = JClassLoader::get_system_class_loader(env)?;
+                for name in [
+                    "CancellationSignal",
+                    "CancellationSignal$Revoked",
+                    "CancellationSignal$Fix",
+                    "CancellationSignal$Manager",
+                ] {
+                    let bytes =
+                        fs::read(out.path().join("android/os").join(format!("{name}.class")))
+                            .unwrap();
+                    env.define_class(None::<&jni::strings::JNIStr>, &loader, &bytes)?;
+                }
+                Ok::<_, JniError>(())
+            })
+            .unwrap();
+            vm
+        })
+    }
+
+    fn with_manager(test: impl FnOnce(&mut Env<'_>, &JObject<'_>)) {
+        vm().attach_current_thread(|env| {
+            let manager = env.new_object(
+                const { jni_str!("android/os/CancellationSignal$Manager") },
+                jni_sig!("()V"),
+                &[],
+            )?;
+            test(env, &manager);
+            Ok::<_, JniError>(())
+        })
+        .unwrap();
+    }
+
+    struct WakeFlag(AtomicBool);
+
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a desktop JDK"]
+    fn android_jvm_callback_wakes_pending_receiver() {
+        with_manager(|env, manager| {
+            let mut request = start_current_location(env, manager, "gps").unwrap();
+            let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+            let waker = Arc::clone(&flag).into();
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut request.result).poll(&mut cx).is_pending());
+            env.call_method(manager, jni_str!("deliver"), jni_sig!("()V"), &[])
+                .unwrap();
+            assert!(flag.0.load(Ordering::SeqCst));
+            let fix = request
+                .result
+                .try_recv()
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(fix.as_tuple(), (1.0, 2.0));
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a desktop JDK"]
+    fn android_jvm_drop_cancels_and_ignores_late_callback() {
+        with_manager(|env, manager| {
+            let request = start_current_location(env, manager, "gps").unwrap();
+            drop(request);
+            assert!(
+                env.call_method(manager, jni_str!("isCanceled"), jni_sig!("()Z"), &[])
+                    .unwrap()
+                    .z()
+                    .unwrap()
+            );
+            env.call_method(manager, jni_str!("deliver"), jni_sig!("()V"), &[])
+                .unwrap();
+            assert!(!env.exception_check());
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a desktop JDK"]
+    fn android_jvm_security_exception_after_grant_stops_probe_and_registration() {
+        with_manager(|env, manager| {
+            assert!(provider_enabled(env, manager, "gps", true).unwrap());
+            env.call_method(manager, jni_str!("revoke"), jni_sig!("()V"), &[])
+                .unwrap();
+            let error = provider_enabled(env, manager, "gps", true).unwrap_err();
+            assert!(matches!(error.classify(env), SysGeoError::PermissionDenied));
+            let error = start_current_location(env, manager, "gps").err().unwrap();
+            assert!(matches!(error.classify(env), SysGeoError::PermissionDenied));
+            assert!(!env.exception_check());
+            assert!(
+                env.call_method(manager, jni_str!("isCanceled"), jni_sig!("()Z"), &[])
+                    .unwrap()
+                    .z()
+                    .unwrap()
+            );
+
+            let error = env
+                .throw_new(
+                    jni_str!("java/lang/IllegalStateException"),
+                    jni_str!("ambiguous failure"),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                classify_jni_error(env, error),
+                SysGeoError::PlatformFailure { .. }
+            ));
+        });
+    }
+}

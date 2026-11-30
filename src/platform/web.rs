@@ -14,7 +14,12 @@ pub(super) async fn detect(timeout: Option<Duration>) -> Result<Option<GeoPoint>
     let longitude = reflect_f64(&coords, "longitude")
         .ok_or_else(|| SysGeoError::platform_failure("web", "missing longitude in position"))?;
 
-    validate_geo_point(latitude, longitude).map(Some)
+    GeoPoint {
+        latitude,
+        longitude,
+    }
+    .validated()
+    .map(Some)
 }
 
 pub(super) async fn permission_status() -> Result<PermissionStatus, SysGeoError> {
@@ -23,20 +28,17 @@ pub(super) async fn permission_status() -> Result<PermissionStatus, SysGeoError>
     use web_sys::{PermissionDescriptor, PermissionName, PermissionState};
 
     let navigator = navigator()?;
-    let permissions = match navigator.permissions() {
-        Ok(permissions) => permissions,
-        Err(_) => return Ok(PermissionStatus::Prompt),
+    let Ok(permissions) = navigator.permissions() else {
+        return Ok(PermissionStatus::Unknown);
     };
 
     let descriptor = PermissionDescriptor::new(PermissionName::Geolocation);
-    let query = match permissions.query(descriptor.unchecked_ref::<js_sys::Object>()) {
-        Ok(query) => query,
-        Err(_) => return Ok(PermissionStatus::Prompt),
+    let Ok(query) = permissions.query(descriptor.unchecked_ref::<js_sys::Object>()) else {
+        return Ok(PermissionStatus::Unknown);
     };
 
-    let status = match JsFuture::from(query).await {
-        Ok(status) => status,
-        Err(_) => return Ok(PermissionStatus::Prompt),
+    let Ok(status) = JsFuture::from(query).await else {
+        return Ok(PermissionStatus::Unknown);
     };
 
     let status = status
@@ -47,7 +49,7 @@ pub(super) async fn permission_status() -> Result<PermissionStatus, SysGeoError>
         PermissionState::Granted => PermissionStatus::Granted,
         PermissionState::Denied => PermissionStatus::Denied,
         PermissionState::Prompt => PermissionStatus::Prompt,
-        _ => PermissionStatus::Prompt,
+        _ => PermissionStatus::Unknown,
     })
 }
 
@@ -63,55 +65,64 @@ pub(super) async fn request_permission() -> Result<PermissionStatus, SysGeoError
             Ok(granted_or_denied @ (PermissionStatus::Granted | PermissionStatus::Denied)) => {
                 Ok(granted_or_denied)
             }
-            Ok(_) => Err(original),
-            Err(_) => Err(original),
+            _ => Err(original),
         },
         Err(other) => Err(other),
     }
 }
 
 async fn request_position(timeout: Option<Duration>) -> Result<wasm_bindgen::JsValue, SysGeoError> {
-    use js_sys::{Function, Promise};
-    use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+    use js_sys::Promise;
+    use wasm_bindgen::JsValue;
     use wasm_bindgen_futures::JsFuture;
     use web_sys::PositionOptions;
 
-    let geolocation = navigator().and_then(|navigator| {
-        navigator
-            .geolocation()
-            .map_err(|err| SysGeoError::platform_failure("web", js_error_message(&err)))
-    })?;
-
-    let mut options = PositionOptions::new();
+    let geolocation = navigator()?
+        .geolocation()
+        .map_err(|err| map_geolocation_error(&err))?;
+    let options = PositionOptions::new();
     options.set_enable_high_accuracy(true);
     options.set_maximum_age(0);
     if let Some(timeout) = timeout {
         options.set_timeout(duration_to_timeout_ms(timeout));
     }
 
-    let promise = Promise::new(&mut move |resolve: Function, reject: Function| {
-        let reject_immediate = reject.clone();
-        let success = Closure::once(move |position: JsValue| {
-            let _ = resolve.call1(&JsValue::NULL, &position);
-        });
-        let error = Closure::once(move |err: JsValue| {
-            let _ = reject.call1(&JsValue::NULL, &err);
-        });
-
-        let result = geolocation.get_current_position_with_error_callback_and_options(
-            success.as_ref().unchecked_ref(),
-            Some(error.as_ref().unchecked_ref()),
-            &options,
-        );
-        if let Err(err) = result {
-            let _ = reject_immediate.call1(&JsValue::NULL, &err);
+    // The browser retains ordinary JS promise functions. Even a late callback
+    // after clearWatch cannot call a Rust closure that has already been freed.
+    let mut watch = None;
+    let promise = Promise::new(&mut |resolve, reject| match geolocation
+        .watch_position_with_error_callback_and_options(&resolve, Some(&reject), &options)
+    {
+        Ok(id) => {
+            watch = Some(PositionWatch {
+                provider: &geolocation,
+                id,
+                settle: resolve,
+            })
         }
-
-        success.forget();
-        error.forget();
+        Err(err) => {
+            let _ = reject.call1(&JsValue::UNDEFINED, &err);
+        }
     });
+    let result = JsFuture::from(promise)
+        .await
+        .map_err(|err| map_geolocation_error(&err));
+    drop(watch);
+    result
+}
 
-    JsFuture::from(promise).await.map_err(map_geolocation_error)
+struct PositionWatch<'a> {
+    provider: &'a web_sys::Geolocation,
+    id: i32,
+    settle: js_sys::Function,
+}
+
+impl Drop for PositionWatch<'_> {
+    fn drop(&mut self) {
+        self.provider.clear_watch(self.id);
+        // On cancellation also release the pending JsFuture's promise reactions.
+        let _ = self.settle.call0(&wasm_bindgen::JsValue::UNDEFINED);
+    }
 }
 
 fn navigator() -> Result<web_sys::Navigator, SysGeoError> {
@@ -121,12 +132,18 @@ fn navigator() -> Result<web_sys::Navigator, SysGeoError> {
     Ok(window.navigator())
 }
 
-fn map_geolocation_error(err: wasm_bindgen::JsValue) -> SysGeoError {
-    match reflect_u16(&err, "code") {
-        Some(1) => SysGeoError::PermissionDenied,
-        Some(3) => SysGeoError::Timeout,
+fn map_geolocation_error(err: &wasm_bindgen::JsValue) -> SysGeoError {
+    if matches!(
+        reflect_string(err, "name").as_deref(),
+        Some("SecurityError" | "NotAllowedError")
+    ) {
+        return SysGeoError::PermissionDenied;
+    }
+    match reflect_f64(err, "code") {
+        Some(1.0) => SysGeoError::PermissionDenied,
+        Some(3.0) => SysGeoError::Timeout,
         _ => {
-            let message = reflect_string(&err, "message").unwrap_or_else(|| js_error_message(&err));
+            let message = reflect_string(err, "message").unwrap_or_else(|| js_error_message(err));
             let lower = message.to_ascii_lowercase();
             if lower.contains("secure context") || lower.contains("secure origins") {
                 SysGeoError::platform_failure(
@@ -142,21 +159,8 @@ fn map_geolocation_error(err: wasm_bindgen::JsValue) -> SysGeoError {
     }
 }
 
-fn validate_geo_point(latitude: f64, longitude: f64) -> Result<GeoPoint, SysGeoError> {
-    let latitude_ok = latitude.is_finite() && (-90.0..=90.0).contains(&latitude);
-    let longitude_ok = longitude.is_finite() && (-180.0..=180.0).contains(&longitude);
-    if !(latitude_ok && longitude_ok) {
-        return Err(SysGeoError::InvalidCoordinates);
-    }
-
-    Ok(GeoPoint {
-        latitude,
-        longitude,
-    })
-}
-
 fn duration_to_timeout_ms(timeout: Duration) -> u32 {
-    timeout.as_millis().min(u128::from(u32::MAX)) as u32
+    u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX)
 }
 
 fn reflect_f64(value: &wasm_bindgen::JsValue, key: &str) -> Option<f64> {
@@ -164,10 +168,6 @@ fn reflect_f64(value: &wasm_bindgen::JsValue, key: &str) -> Option<f64> {
     use wasm_bindgen::JsValue;
 
     Reflect::get(value, &JsValue::from_str(key)).ok()?.as_f64()
-}
-
-fn reflect_u16(value: &wasm_bindgen::JsValue, key: &str) -> Option<u16> {
-    reflect_f64(value, key).map(|number| number as u16)
 }
 
 fn reflect_string(value: &wasm_bindgen::JsValue, key: &str) -> Option<String> {

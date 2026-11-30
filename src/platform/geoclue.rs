@@ -6,14 +6,18 @@ use crate::{
 };
 use std::{
     env,
-    path::Path,
+    future::Future,
+    io::ErrorKind,
+    pin::Pin,
     time::{Duration, Instant},
 };
-use zbus::{Connection, OwnedObjectPath, proxy};
+use zbus::{Connection, OwnedObjectPath, fdo, proxy, proxy::CacheProperties};
+use zruntime::SharedRuntime;
 
 const GEOCLUE_SERVICE_UNAVAILABLE: &str = "GeoClue service is not available on this system";
 const DEFAULT_FIX_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const CLEANUP_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[proxy(
     interface = "org.freedesktop.GeoClue2.Manager",
@@ -64,13 +68,64 @@ trait GeoClueLocation {
     fn longitude(&self) -> zbus::Result<f64>;
 }
 
-pub(super) async fn detect(timeout: Option<Duration>) -> Result<Option<GeoPoint>, SysGeoError> {
-    if should_skip_geoclue_runtime() {
-        return Err(geoclue_backend_unavailable(GEOCLUE_SERVICE_UNAVAILABLE));
+// Drop can occur while waiting for a fix, Stop, or DeleteClient. Move the same
+// partially polled cleanup future onto the runtime so each call runs once.
+struct ClientCleanup {
+    runtime: SharedRuntime,
+    pending: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl ClientCleanup {
+    fn new(
+        runtime: SharedRuntime,
+        manager: GeoClueManagerProxy<'static>,
+        path: OwnedObjectPath,
+    ) -> Self {
+        let timer = runtime.clone();
+        Self {
+            runtime,
+            pending: Some(Box::pin(async move {
+                let _ = timer
+                    .timeout(CLEANUP_CALL_TIMEOUT, manager.delete_client(path))
+                    .await;
+            })),
+        }
     }
 
-    let connection = session_connection().await?;
-    let manager = GeoClueManagerProxy::new(&connection)
+    fn stop_before_delete(&mut self, client: GeoClueClientProxy<'static>) {
+        if let Some(delete) = self.pending.take() {
+            let timer = self.runtime.clone();
+            self.pending = Some(Box::pin(async move {
+                // An unresponsive Stop must still give DeleteClient a chance.
+                let _ = timer.timeout(CLEANUP_CALL_TIMEOUT, client.stop()).await;
+                delete.await;
+            }));
+        }
+    }
+
+    async fn finish(mut self) {
+        if let Some(cleanup) = &mut self.pending {
+            cleanup.await;
+        }
+        self.pending = None;
+    }
+}
+
+impl Drop for ClientCleanup {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.pending.take() {
+            self.runtime
+                .spawn("GeoClue client cleanup", cleanup)
+                .detach();
+        }
+    }
+}
+
+pub(super) async fn detect(timeout: Option<Duration>) -> Result<Option<GeoPoint>, SysGeoError> {
+    let connection = system_connection().await?;
+    let manager = GeoClueManagerProxy::builder(&connection)
+        .cache_properties(CacheProperties::No)
+        .build()
         .await
         .map_err(map_geoclue_error)?;
     let available_accuracy = manager
@@ -81,9 +136,27 @@ pub(super) async fn detect(timeout: Option<Duration>) -> Result<Option<GeoPoint>
         return Ok(None);
     }
 
-    let client_path = manager.get_client().await.map_err(map_geoclue_error)?;
-    let client = GeoClueClientProxy::builder(&connection)
-        .path(client_path.clone())
+    let runtime =
+        SharedRuntime::current().map_err(|err| SysGeoError::platform_failure("geoclue", err))?;
+    let path = manager.get_client().await.map_err(map_geoclue_error)?;
+    let mut cleanup = ClientCleanup::new(runtime, manager, path.clone());
+    // Preserve provider failures (especially revocation) immediately. The
+    // guard finishes cleanup in the background if a result or deadline fails.
+    let result = read_client(&connection, path, available_accuracy, timeout, &mut cleanup).await?;
+    cleanup.finish().await;
+    Ok(result)
+}
+
+async fn read_client(
+    connection: &Connection,
+    path: OwnedObjectPath,
+    available_accuracy: u32,
+    timeout: Option<Duration>,
+    cleanup: &mut ClientCleanup,
+) -> Result<Option<GeoPoint>, SysGeoError> {
+    let client = GeoClueClientProxy::builder(connection)
+        .path(path)
+        .cache_properties(CacheProperties::No)
         .build()
         .await
         .map_err(map_geoclue_error)?;
@@ -105,6 +178,8 @@ pub(super) async fn detect(timeout: Option<Duration>) -> Result<Option<GeoPoint>
         .set_time_threshold(0)
         .await
         .map_err(map_geoclue_error)?;
+    // Start may reach the service even if its reply is never received.
+    cleanup.stop_before_delete(client.clone());
     client.start().await.map_err(map_geoclue_error)?;
 
     let timeout = timeout.unwrap_or(DEFAULT_FIX_TIMEOUT);
@@ -116,8 +191,6 @@ pub(super) async fn detect(timeout: Option<Duration>) -> Result<Option<GeoPoint>
         }
 
         if started.elapsed() >= timeout {
-            let _ = client.stop().await;
-            let _ = manager.delete_client(client_path.clone()).await;
             return Err(SysGeoError::Timeout);
         }
 
@@ -125,49 +198,50 @@ pub(super) async fn detect(timeout: Option<Duration>) -> Result<Option<GeoPoint>
             .await;
     };
 
-    let location = GeoClueLocationProxy::builder(&connection)
+    let location = GeoClueLocationProxy::builder(connection)
         .path(location_path)
+        .cache_properties(CacheProperties::No)
         .build()
         .await
         .map_err(map_geoclue_error)?;
     let latitude = location.latitude().await.map_err(map_geoclue_error)?;
     let longitude = location.longitude().await.map_err(map_geoclue_error)?;
 
-    let _ = client.stop().await;
-    let _ = manager.delete_client(client_path).await;
-
-    validate_geo_point(latitude, longitude).map(Some)
+    GeoPoint {
+        latitude,
+        longitude,
+    }
+    .validated()
+    .map(Some)
 }
 
 pub(super) async fn permission_status() -> Result<PermissionStatus, SysGeoError> {
-    if should_skip_geoclue_runtime() {
-        return Err(geoclue_backend_unavailable(GEOCLUE_SERVICE_UNAVAILABLE));
-    }
-
-    let connection = session_connection().await?;
-    let manager = GeoClueManagerProxy::new(&connection)
+    let connection = system_connection().await?;
+    let manager = GeoClueManagerProxy::builder(&connection)
+        .cache_properties(CacheProperties::No)
+        .build()
         .await
         .map_err(map_geoclue_error)?;
-    let available_accuracy = manager
+    // This property confirms the service is reachable. GeoClue exposes no
+    // per-app consent query, regardless of the currently available accuracy.
+    manager
         .available_accuracy_level()
         .await
         .map_err(map_geoclue_error)?;
 
-    Ok(if available_accuracy == 0 {
-        PermissionStatus::Unsupported
-    } else {
-        PermissionStatus::Prompt
-    })
+    Ok(PermissionStatus::Unknown)
 }
 
+#[allow(clippy::unused_async, reason = "shared async platform interface")]
 pub(super) async fn request_permission() -> Result<PermissionStatus, SysGeoError> {
-    permission_status().await
+    Err(SysGeoError::HostManagedPermission)
 }
 
-async fn session_connection() -> Result<Connection, SysGeoError> {
-    Connection::session()
-        .await
-        .map_err(|_| SysGeoError::BackendUnavailable(GEOCLUE_SERVICE_UNAVAILABLE))
+async fn system_connection() -> Result<Connection, SysGeoError> {
+    if should_skip_geoclue_runtime() {
+        return Err(geoclue_backend_unavailable(GEOCLUE_SERVICE_UNAVAILABLE));
+    }
+    Connection::system().await.map_err(map_geoclue_error)
 }
 
 fn should_skip_geoclue_runtime() -> bool {
@@ -175,7 +249,7 @@ fn should_skip_geoclue_runtime() -> bool {
         explicit_skip: env_var_truthy("SYS_GEO_SKIP_GEOCLUE"),
         flatpak_runtime: env_var_present("FLATPAK_ID"),
         graphical_session: has_graphical_session_hint(),
-        session_bus_hint: has_session_bus_hint(),
+        ..LinuxDesktopEnvironment::default()
     })
 }
 
@@ -191,16 +265,6 @@ fn has_graphical_session_hint() -> bool {
     ]
     .into_iter()
     .any(env_var_present)
-}
-
-fn has_session_bus_hint() -> bool {
-    env_var_present("DBUS_SESSION_BUS_ADDRESS") || xdg_runtime_session_bus_exists()
-}
-
-fn xdg_runtime_session_bus_exists() -> bool {
-    env::var_os("XDG_RUNTIME_DIR")
-        .filter(|value| !value.is_empty())
-        .is_some_and(|value| Path::new(&value).join("bus").exists())
 }
 
 fn env_var_present(name: &str) -> bool {
@@ -235,35 +299,36 @@ fn desktop_id() -> String {
 }
 
 fn map_geoclue_error(err: zbus::Error) -> SysGeoError {
-    if let zbus::Error::MethodError(name, detail, _) = &err {
-        let message = detail.clone().unwrap_or_else(|| name.to_string());
-        let name = name.as_str();
-        if name == "org.freedesktop.DBus.Error.ServiceUnknown"
-            || name == "org.freedesktop.DBus.Error.NameHasNoOwner"
-        {
-            return SysGeoError::BackendUnavailable(GEOCLUE_SERVICE_UNAVAILABLE);
-        }
-        if name == "org.freedesktop.DBus.Error.AccessDenied" {
-            return SysGeoError::PermissionDenied;
-        }
-        if message.contains("DesktopId") {
+    match &err {
+        zbus::Error::FDO(error) => match error.as_ref() {
+            fdo::Error::AccessDenied(_) | fdo::Error::AuthFailed(_) => {
+                return SysGeoError::PermissionDenied;
+            }
+            fdo::Error::InteractiveAuthorizationRequired(_) => {
+                return SysGeoError::PermissionRequired;
+            }
+            fdo::Error::ServiceUnknown(_)
+            | fdo::Error::NameHasNoOwner(_)
+            | fdo::Error::NoServer(_) => {
+                return SysGeoError::BackendUnavailable(GEOCLUE_SERVICE_UNAVAILABLE);
+            }
+            fdo::Error::Failed(detail) if detail.contains("DesktopId") => {
+                return SysGeoError::PermissionRequired;
+            }
+            _ => {}
+        },
+        zbus::Error::Connection(cause, _) | zbus::Error::InputOutput(cause) => match cause.kind() {
+            ErrorKind::PermissionDenied => return SysGeoError::PermissionDenied,
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
+                return SysGeoError::BackendUnavailable(GEOCLUE_SERVICE_UNAVAILABLE);
+            }
+            _ => {}
+        },
+        zbus::Error::MethodError(_, Some(detail), _) if detail.contains("DesktopId") => {
             return SysGeoError::PermissionRequired;
         }
-        return SysGeoError::platform_failure("geoclue", message);
+        _ => {}
     }
 
     SysGeoError::platform_failure("geoclue", err)
-}
-
-fn validate_geo_point(latitude: f64, longitude: f64) -> Result<GeoPoint, SysGeoError> {
-    let latitude_ok = latitude.is_finite() && (-90.0..=90.0).contains(&latitude);
-    let longitude_ok = longitude.is_finite() && (-180.0..=180.0).contains(&longitude);
-    if !(latitude_ok && longitude_ok) {
-        return Err(SysGeoError::InvalidCoordinates);
-    }
-
-    Ok(GeoPoint {
-        latitude,
-        longitude,
-    })
 }

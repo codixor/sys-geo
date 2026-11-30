@@ -7,25 +7,14 @@ pub struct LinuxDesktopEnvironment {
     pub explicit_skip: bool,
     pub flatpak_runtime: bool,
     pub graphical_session: bool,
+    /// Retained for callers of this test helper. `GeoClue` uses the system bus.
     pub session_bus_hint: bool,
 }
 
 #[doc(hidden)]
 #[must_use]
 pub const fn linux_should_skip_geoclue_runtime(env: LinuxDesktopEnvironment) -> bool {
-    if env.explicit_skip {
-        return true;
-    }
-
-    if env.flatpak_runtime {
-        return false;
-    }
-
-    if !env.graphical_session {
-        return true;
-    }
-
-    !env.session_bus_hint
+    env.explicit_skip || !(env.flatpak_runtime || env.graphical_session)
 }
 
 #[doc(hidden)]

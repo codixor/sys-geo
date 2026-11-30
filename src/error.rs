@@ -9,6 +9,8 @@ pub enum SysGeoError {
     PermissionDenied,
     #[error("location permission is required before a fix can be acquired")]
     PermissionRequired,
+    #[error("the host app or desktop agent must manage the location permission request")]
+    HostManagedPermission,
     #[error("{backend} geolocation provider failed: {message}")]
     PlatformFailure {
         backend: &'static str,

@@ -8,11 +8,13 @@ use rs_geoip::{
     },
 };
 use std::{
-    net::{IpAddr, Ipv4Addr},
+    cell::Cell,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::OnceLock,
 };
 use sys_geo::{
-    GeoFixAccuracy, GeoFixSource, GeoIpFallbackError, GeoPoint, SysGeoError, apply_geo_ip_fallback,
+    GeoFixAccuracy, GeoFixSource, GeoIpFallbackError, GeoIpLookup, GeoPoint, SysGeoError,
+    apply_geo_ip_fallback,
 };
 
 fn resolver() -> &'static GeoIpResolver {
@@ -38,24 +40,48 @@ fn resolver() -> &'static GeoIpResolver {
     })
 }
 
+struct CountingResolver(Cell<u8>);
+
+impl GeoIpLookup for CountingResolver {
+    fn lookup_ip(&self, ip: IpAddr) -> Result<Option<rs_geoip::GeoFix>, rs_geoip::GeoIpError> {
+        self.0.set(self.0.get() + 1);
+        resolver().lookup_ip(ip)
+    }
+}
+
 fuzz_target!(|input: (u8, u8, u8)| {
     let (mode, subnet, host) = input;
-    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, subnet, host));
+    let ip = if mode & 0x80 == 0 {
+        IpAddr::V4(Ipv4Addr::new(192, 0, subnet, host))
+    } else {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    };
     let point = GeoPoint {
         latitude: f64::from(host) / 4.0,
         longitude: -10.0,
     };
-    let system = match mode % 7 {
+    let system = match mode % 10 {
         0 => Ok(Some(point)),
         1 => Err(SysGeoError::PermissionDenied),
         2 => Err(SysGeoError::PermissionRequired),
         3 => Ok(None),
         4 => Err(SysGeoError::Timeout),
         5 => Err(SysGeoError::InvalidCoordinates),
+        9 => Ok(Some(GeoPoint {
+            latitude: f64::NAN,
+            longitude: 0.0,
+        })),
+        7 => Err(SysGeoError::PlatformFailure {
+            backend: "fixture",
+            message: "unclassified".into(),
+        }),
+        8 => Err(SysGeoError::HostManagedPermission),
         _ => Err(SysGeoError::BackendUnavailable("fixture")),
     };
-    let result = apply_geo_ip_fallback(system, ip, resolver());
-    match mode % 7 {
+    let lookup = CountingResolver(Cell::new(0));
+    let result = apply_geo_ip_fallback(system, ip, &lookup);
+    assert_eq!(lookup.0.get(), u8::from(matches!(mode % 10, 3 | 5 | 6 | 9)));
+    match mode % 10 {
         0 => {
             let fix = result.unwrap().unwrap();
             assert_eq!(
@@ -71,7 +97,23 @@ fuzz_target!(|input: (u8, u8, u8)| {
             result,
             Err(GeoIpFallbackError::System(SysGeoError::PermissionRequired))
         )),
-        _ if subnet == 2 => {
+        4 => assert!(matches!(
+            result,
+            Err(GeoIpFallbackError::System(SysGeoError::Timeout))
+        )),
+        7 => assert!(matches!(
+            result,
+            Err(GeoIpFallbackError::System(
+                SysGeoError::PlatformFailure { .. }
+            ))
+        )),
+        8 => assert!(matches!(
+            result,
+            Err(GeoIpFallbackError::System(
+                SysGeoError::HostManagedPermission
+            ))
+        )),
+        _ if ip.is_ipv4() && subnet == 2 => {
             let fix = result.unwrap().unwrap();
             assert_eq!(fix.accuracy, GeoFixAccuracy::ApproximateIp);
             assert_eq!(fix.point.as_tuple(), (7.0, -3.0));

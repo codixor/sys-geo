@@ -8,6 +8,7 @@
 //! - [`GeoPoint`] for uniform latitude/longitude output
 //! - [`request_permission`] for explicit prompt-driven permission flows
 
+mod deadline;
 mod error;
 #[cfg(feature = "geo-ip-fallback")]
 mod geo_ip_fallback;
@@ -32,6 +33,27 @@ pub struct GeoPoint {
 }
 
 impl GeoPoint {
+    #[cfg(any(
+        feature = "geo-ip-fallback",
+        target_arch = "wasm32",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android"
+    ))]
+    fn validated(self) -> Result<Self, SysGeoError> {
+        if (-90.0..=90.0).contains(&self.latitude) && (-180.0..=180.0).contains(&self.longitude) {
+            Ok(self)
+        } else {
+            Err(SysGeoError::InvalidCoordinates)
+        }
+    }
+
     /// Returns this point as a tuple.
     #[must_use]
     pub fn as_tuple(self) -> (f64, f64) {
@@ -45,6 +67,8 @@ pub enum PermissionStatus {
     Granted,
     Denied,
     Prompt,
+    /// The host cannot determine consent without user or platform interaction.
+    Unknown,
     Unsupported,
 }
 
@@ -60,21 +84,21 @@ pub async fn detect() -> Result<Option<GeoPoint>, SysGeoError> {
 
 /// Detects the current device location with a timeout.
 ///
-/// This is an additive helper over [`detect`]. Backends that expose a native
-/// timeout-aware one-shot API can use it directly; other backends may still
-/// delegate to the same detection flow for now.
+/// The timeout starts on the first poll and covers provider setup, authorization
+/// and position acquisition. A zero timeout returns before starting the provider.
+/// The executor must keep polling and the host event loop running. A synchronous
+/// OS call already in progress can return control only when that call completes.
 ///
 /// # Errors
 ///
 /// Returns the same typed error path as [`detect`].
 pub async fn detect_with_timeout(timeout: Duration) -> Result<Option<GeoPoint>, SysGeoError> {
-    platform::detect(Some(timeout)).await
+    deadline::within(timeout, platform::detect(Some(timeout))).await
 }
 
 /// Reports the current best-effort permission state for system geolocation.
 ///
-/// This is additive and may use platform-specific heuristics until every target
-/// has a dedicated permission API.
+/// Returns [`PermissionStatus::Unknown`] when the backend cannot observe consent.
 ///
 /// # Errors
 ///
@@ -92,7 +116,9 @@ pub async fn permission_status() -> Result<PermissionStatus, SysGeoError> {
 /// # Errors
 ///
 /// Returns a typed provider error when the active platform implementation
-/// cannot initiate or resolve the permission request.
+/// cannot initiate or resolve the permission request. Android activities and
+/// `GeoClue` desktop agents manage their own prompts and can return
+/// [`SysGeoError::HostManagedPermission`]. Windows requests require a foreground UI thread.
 pub async fn request_permission() -> Result<PermissionStatus, SysGeoError> {
     platform::request_permission().await
 }

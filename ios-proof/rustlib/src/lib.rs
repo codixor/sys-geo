@@ -52,6 +52,7 @@ fn format_error(error: &SysGeoError) -> String {
         SysGeoError::BackendUnavailable(message) => format!("BackendUnavailable({message})"),
         SysGeoError::PermissionDenied => "PermissionDenied".to_owned(),
         SysGeoError::PermissionRequired => "PermissionRequired".to_owned(),
+        SysGeoError::HostManagedPermission => "HostManagedPermission".to_owned(),
         SysGeoError::PlatformFailure { backend, message } => {
             format!("PlatformFailure({backend},{message})")
         }

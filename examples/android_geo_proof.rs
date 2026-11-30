@@ -49,6 +49,7 @@ fn format_error(error: &SysGeoError) -> String {
     match error {
         SysGeoError::BackendUnavailable(message) => format!("BackendUnavailable({message})"),
         SysGeoError::PermissionDenied => "PermissionDenied".to_owned(),
+        SysGeoError::HostManagedPermission => "HostManagedPermission".to_owned(),
         SysGeoError::PermissionRequired => "PermissionRequired".to_owned(),
         SysGeoError::PlatformFailure { backend, message } => {
             format!("PlatformFailure({backend},{message})")
@@ -63,7 +64,10 @@ fn run_proof() {
     match pollster::block_on(permission_status()) {
         Ok(status) => {
             info!("proof-permission={status:?}");
-            if matches!(status, PermissionStatus::Prompt | PermissionStatus::Denied) {
+            if matches!(
+                status,
+                PermissionStatus::Prompt | PermissionStatus::Denied | PermissionStatus::Unknown
+            ) {
                 info!("proof-permission-blocked={status:?}");
             }
         }
@@ -75,7 +79,10 @@ fn run_proof() {
     match pollster::block_on(request_permission()) {
         Ok(status) => {
             info!("proof-request-permission={status:?}");
-            if matches!(status, PermissionStatus::Prompt | PermissionStatus::Denied) {
+            if matches!(
+                status,
+                PermissionStatus::Prompt | PermissionStatus::Denied | PermissionStatus::Unknown
+            ) {
                 info!("proof-request-permission-blocked={status:?}");
             }
         }

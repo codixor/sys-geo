@@ -1,8 +1,12 @@
 #![cfg(feature = "geo-ip-fallback")]
 
+#[path = "support/city_pack.rs"]
+mod city_pack;
+
 use rs_geoip::{AccuracyKind, GeoFix as GeoIpFix, GeoIpError, GeoPoint as GeoIpPoint, GeoSource};
 use std::{
     cell::{Cell, RefCell},
+    fmt::Write as _,
     net::{IpAddr, Ipv4Addr},
 };
 use sys_geo::{
@@ -59,6 +63,11 @@ fn fallback_matrix() -> String {
             Ok(Some(sample_geo_ip_fix())),
         ),
         render_case(
+            "host_managed",
+            Err(SysGeoError::HostManagedPermission),
+            Ok(Some(sample_geo_ip_fix())),
+        ),
+        render_case(
             "fallback_none",
             Err(SysGeoError::BackendUnavailable("no system backend")),
             Ok(None),
@@ -71,7 +80,14 @@ fn fallback_matrix() -> String {
     ];
 
     let mut summary = cases.join("\n\n");
-    summary.push('\n');
+    let ipv6 = "2001:db8::1".parse().unwrap();
+    let outcome = apply_geo_ip_fallback(Ok(None), ipv6, &city_pack::resolver());
+    write!(
+        summary,
+        "\n\ncase=packed_resolver_ipv6\noutcome={}\n",
+        format_outcome(&outcome)
+    )
+    .unwrap();
     summary
 }
 
@@ -122,6 +138,7 @@ fn format_system_error(error: &SysGeoError) -> String {
     match error {
         SysGeoError::BackendUnavailable(message) => format!("BackendUnavailable({message})"),
         SysGeoError::PermissionDenied => "PermissionDenied".to_owned(),
+        SysGeoError::HostManagedPermission => "HostManagedPermission".to_owned(),
         SysGeoError::PermissionRequired => "PermissionRequired".to_owned(),
         SysGeoError::PlatformFailure { backend, message } => {
             format!("PlatformFailure({backend},{message})")

@@ -1,4 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
+mod support;
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use rs_geoip::GeoIpResolver;
     use std::{env, net::IpAddr, time::Duration};
@@ -9,7 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ip: IpAddr = args.next().ok_or(usage)?.parse()?;
     let path = args.next().ok_or(usage)?;
     let resolver = GeoIpResolver::from_paged_packed_file(path)?;
-    match pollster::block_on(detect_with_timeout_and_geo_ip_fallback(
+    match support::block_on(detect_with_timeout_and_geo_ip_fallback(
         Duration::from_secs(1),
         ip,
         &resolver,

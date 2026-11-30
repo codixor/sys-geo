@@ -1,6 +1,12 @@
 use crate::{GeoPoint, PermissionStatus, SysGeoError};
 use std::time::Duration;
 
+// Exercise Android JNI ownership and exception translation against a synthetic
+// host JVM in the Windows test job.
+#[cfg(all(test, windows))]
+#[allow(dead_code)]
+mod android;
+
 cfg_if::cfg_if! {
     if #[cfg(target_os = "windows")] {
         mod windows;

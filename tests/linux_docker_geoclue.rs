@@ -2,12 +2,17 @@
 
 use std::{
     env,
-    ffi::OsString,
-    process::Command,
+    io::{BufRead, BufReader},
+    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
 };
 
-use sys_geo::{GeoPoint, detect, permission_status};
+use sys_geo::{
+    GeoPoint, PermissionStatus, SysGeoError, detect, detect_with_timeout, permission_status,
+    request_permission,
+};
 use zbus::{OwnedObjectPath, connection::Builder, interface};
 
 const GEOCLUE_SERVICE_NAME: &str = "org.freedesktop.GeoClue2";
@@ -16,32 +21,25 @@ const CLIENT_PATH: &str = "/org/freedesktop/GeoClue2/Client0";
 const LOCATION_PATH: &str = "/org/freedesktop/GeoClue2/Location0";
 const ROOT_PATH: &str = "/";
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 #[test]
 fn linux_geoclue_backend_roundtrip_matches_golden() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let bus = SessionBus::spawn();
-    let _dbus_env = EnvVarGuard::set("DBUS_SESSION_BUS_ADDRESS", &bus.address);
-    let _desktop = EnvVarGuard::set("DISPLAY", ":test");
-    let _desktop_id = EnvVarGuard::set("SYS_GEO_DESKTOP_ID", "sys-geo-linux-docker");
+    with_mock(Scenario::Fix, |state| {
+        let permission =
+            pollster::block_on(permission_status()).expect("permission_status should succeed");
+        assert!(matches!(
+            pollster::block_on(request_permission()),
+            Err(SysGeoError::HostManagedPermission)
+        ));
+        assert_eq!(state.lock().unwrap().allocated, 0);
+        let point = pollster::block_on(detect())
+            .expect("detect should succeed")
+            .expect("detect should return a fix");
 
-    let state = Arc::new(Mutex::new(MockGeoClueState::default()));
-    let _service = MockGeoClueService::serve(&bus.address, Arc::clone(&state));
-
-    let permission =
-        pollster::block_on(permission_status()).expect("permission_status should succeed");
-    let point = pollster::block_on(detect())
-        .expect("detect should succeed")
-        .expect("detect should return a fix");
-
-    let state = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let actual = format!(
-        "permission_status={permission:?}\n\
+        let state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let actual = format!(
+            "permission_status={permission:?}\n\
 detect=({}, {})\n\
 desktop_id={}\n\
 requested_accuracy_level={}\n\
@@ -50,33 +48,218 @@ time_threshold={}\n\
 started={}\n\
 stopped={}\n\
 deleted={}\n",
-        point.latitude,
-        point.longitude,
-        state.desktop_id.as_deref().unwrap_or(""),
-        state.requested_accuracy_level.unwrap_or_default(),
-        state.distance_threshold.unwrap_or_default(),
-        state.time_threshold.unwrap_or_default(),
-        state.started,
-        state.stopped,
-        state.deleted,
-    );
+            point.latitude,
+            point.longitude,
+            state.desktop_id.as_deref().unwrap_or(""),
+            state.requested_accuracy_level.unwrap_or_default(),
+            state.distance_threshold.unwrap_or_default(),
+            state.time_threshold.unwrap_or_default(),
+            state.started,
+            state.stops == 1,
+            state.deletes == 1,
+        );
 
-    assert_eq!(
-        actual,
-        include_str!("golden/linux_docker_geoclue.txt"),
-        "linux GeoClue docker runtime contract drifted",
+        assert_eq!(
+            actual,
+            include_str!("golden/linux_docker_geoclue.txt"),
+            "linux GeoClue docker runtime contract drifted",
+        );
+    });
+}
+
+#[test]
+fn configuration_failure_deletes_client_before_start() {
+    with_mock(Scenario::FailConfiguration, |state| {
+        assert!(matches!(
+            pollster::block_on(detect()),
+            Err(SysGeoError::PlatformFailure { .. })
+        ));
+        wait_until(|| state.lock().unwrap().deletes > 0);
+        let state = state.lock().unwrap();
+        assert_eq!(
+            (state.allocated, state.started, state.stops, state.deletes),
+            (1, false, 0, 1)
+        );
+    });
+}
+
+#[test]
+fn access_denied_after_start_is_typed_and_client_is_released() {
+    with_mock(Scenario::DenyLocation, |state| {
+        let result = pollster::block_on(detect_with_timeout(Duration::from_secs(2)));
+        assert!(
+            matches!(result, Err(SysGeoError::PermissionDenied)),
+            "{result:?}"
+        );
+        state.lock().unwrap().release_stop = true;
+        wait_until(|| state.lock().unwrap().deletes > 0);
+        let state = state.lock().unwrap();
+        assert_eq!((state.started, state.stops, state.deletes), (true, 1, 1));
+    });
+}
+
+#[cfg(feature = "geo-ip-fallback")]
+#[test]
+fn revocation_during_native_lookup_prevents_ip_lookup() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use sys_geo::{GeoIpFallbackError, GeoIpLookup, detect_with_timeout_and_geo_ip_fallback};
+
+    struct UnexpectedLookup;
+    impl GeoIpLookup for UnexpectedLookup {
+        fn lookup_ip(&self, _: IpAddr) -> Result<Option<rs_geoip::GeoFix>, rs_geoip::GeoIpError> {
+            panic!("IP lookup reached after native permission was revoked")
+        }
+    }
+
+    with_mock(Scenario::DenyLocation, |state| {
+        let result = pollster::block_on(detect_with_timeout_and_geo_ip_fallback(
+            Duration::from_secs(2),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &UnexpectedLookup,
+        ));
+        assert!(
+            matches!(
+                result,
+                Err(GeoIpFallbackError::System(SysGeoError::PermissionDenied))
+            ),
+            "{result:?}"
+        );
+        state.lock().unwrap().release_stop = true;
+        wait_until(|| state.lock().unwrap().deletes > 0);
+    });
+}
+
+#[test]
+fn cancelling_pending_fix_stops_and_deletes_client() {
+    with_mock(Scenario::NoFixYet, |state| {
+        let lookup = zruntime::spawn(detect());
+        wait_until(|| state.lock().unwrap().location_read);
+        assert!(pollster::block_on(lookup.cancel()).is_none());
+        wait_until(|| state.lock().unwrap().deletes > 0);
+        let state = state.lock().unwrap();
+        assert_eq!((state.stops, state.deletes), (1, 1));
+    });
+}
+
+#[test]
+fn cancelling_during_stop_continues_cleanup_once() {
+    with_mock(Scenario::WaitInStop, |state| {
+        let lookup = zruntime::spawn(detect());
+        wait_until(|| state.lock().unwrap().stops == 1);
+        assert!(pollster::block_on(lookup.cancel()).is_none());
+        // Even a missing Stop reply must not keep the connection alive forever.
+        wait_until(|| state.lock().unwrap().deletes > 0);
+        let mut state = state.lock().unwrap();
+        state.release_stop = true;
+        assert_eq!((state.stops, state.deletes), (1, 1));
+    });
+}
+
+#[test]
+fn no_available_fix_does_not_imply_a_permission_state() {
+    with_mock(Scenario::NoSource, |state| {
+        assert_eq!(
+            pollster::block_on(permission_status()).unwrap(),
+            PermissionStatus::Unknown
+        );
+        assert!(pollster::block_on(detect()).unwrap().is_none());
+        assert_eq!(state.lock().unwrap().allocated, 0);
+    });
+}
+
+#[test]
+fn missing_service_is_reported_as_unavailable() {
+    with_mock(Scenario::MissingService, |_| {
+        let result = pollster::block_on(permission_status());
+        assert!(
+            matches!(result, Err(SysGeoError::BackendUnavailable(_))),
+            "{result:?}"
+        );
+    });
+}
+
+#[test]
+fn timed_detection_expires_during_manager_setup() {
+    with_mock(Scenario::SlowManager, |state| {
+        let result = pollster::block_on(detect_with_timeout(Duration::from_millis(100)));
+        assert!(matches!(result, Err(SysGeoError::Timeout)), "{result:?}");
+        assert_eq!(state.lock().unwrap().allocated, 0);
+    });
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "mock service transition timed out"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// Start each test client in its own process with only the private system bus
+// reachable. The test process never mutates environment shared by Rust threads.
+fn with_mock(scenario: Scenario, run: impl FnOnce(&Mutex<MockGeoClueState>)) {
+    let current = thread::current();
+    let name = current.name().expect("named test thread");
+    if env::var("SYS_GEO_PRIVATE_TEST").as_deref() == Ok(name) {
+        let state = Arc::new(Mutex::new(MockGeoClueState {
+            scenario,
+            ..Default::default()
+        }));
+        let address = env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap();
+        let _service = (scenario != Scenario::MissingService)
+            .then(|| MockGeoClueService::serve(&address, Arc::clone(&state)));
+        run(&state);
+        return;
+    }
+
+    let bus = PrivateBus::spawn();
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env("SYS_GEO_PRIVATE_TEST", name)
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &bus.address)
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
+        .env("DISPLAY", ":test")
+        .env("SYS_GEO_DESKTOP_ID", "sys-geo-linux-docker")
+        .env_remove("SYS_GEO_SKIP_GEOCLUE")
+        .output()
+        .expect("run isolated GeoClue client");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Scenario {
+    #[default]
+    Fix,
+    FailConfiguration,
+    DenyLocation,
+    NoFixYet,
+    WaitInStop,
+    NoSource,
+    SlowManager,
+    MissingService,
 }
 
 #[derive(Debug, Default)]
 struct MockGeoClueState {
+    scenario: Scenario,
+    allocated: usize,
     desktop_id: Option<String>,
     requested_accuracy_level: Option<u32>,
     distance_threshold: Option<u32>,
     time_threshold: Option<u32>,
     started: bool,
-    stopped: bool,
-    deleted: bool,
+    location_read: bool,
+    stops: usize,
+    release_stop: bool,
+    deletes: usize,
 }
 
 #[derive(Clone)]
@@ -86,8 +269,8 @@ struct MockGeoClueManager {
 
 #[interface(name = "org.freedesktop.GeoClue2.Manager")]
 impl MockGeoClueManager {
-    #[allow(clippy::unused_self, reason = "D-Bus interface method")]
     fn get_client(&self) -> OwnedObjectPath {
+        self.state.lock().unwrap().allocated += 1;
         CLIENT_PATH.try_into().expect("valid client object path")
     }
 
@@ -97,13 +280,20 @@ impl MockGeoClueManager {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .deleted = true;
+            .deletes += 1;
     }
 
     #[zbus(property)]
-    #[allow(clippy::unused_self, reason = "D-Bus interface property")]
-    fn available_accuracy_level(&self) -> u32 {
-        8
+    async fn available_accuracy_level(&self) -> u32 {
+        let scenario = self.state.lock().unwrap().scenario;
+        match scenario {
+            Scenario::NoSource => 0,
+            Scenario::SlowManager => {
+                futures_timer::Delay::new(Duration::from_secs(1)).await;
+                8
+            }
+            _ => 8,
+        }
     }
 }
 
@@ -121,34 +311,44 @@ impl MockGeoClueClient {
             .started = true;
     }
 
-    fn stop(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .stopped = true;
-    }
-
-    #[zbus(property)]
-    fn location(&self) -> OwnedObjectPath {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.started {
-            LOCATION_PATH
-                .try_into()
-                .expect("valid location object path")
-        } else {
-            ROOT_PATH.try_into().expect("valid root object path")
+    async fn stop(&self) {
+        self.state.lock().unwrap().stops += 1;
+        if matches!(
+            self.state.lock().unwrap().scenario,
+            Scenario::WaitInStop | Scenario::DenyLocation
+        ) {
+            while !self.state.lock().unwrap().release_stop {
+                futures_timer::Delay::new(Duration::from_millis(5)).await;
+            }
         }
     }
 
     #[zbus(property)]
-    fn set_desktop_id(&self, desktop_id: &str) {
-        self.state
+    fn location(&self) -> zbus::fdo::Result<OwnedObjectPath> {
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .desktop_id = Some(desktop_id.to_owned());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.location_read = true;
+        if state.scenario == Scenario::DenyLocation {
+            return Err(zbus::fdo::Error::AccessDenied("revoked".into()));
+        }
+        let path = if state.started && state.scenario != Scenario::NoFixYet {
+            LOCATION_PATH
+        } else {
+            ROOT_PATH
+        };
+        Ok(path.try_into().expect("valid location object path"))
+    }
+
+    #[zbus(property)]
+    fn set_desktop_id(&self, desktop_id: &str) -> zbus::fdo::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.scenario == Scenario::FailConfiguration {
+            return Err(zbus::fdo::Error::Failed("configuration failed".into()));
+        }
+        state.desktop_id = Some(desktop_id.to_owned());
+        Ok(())
     }
 
     #[zbus(property)]
@@ -226,97 +426,42 @@ impl MockGeoClueService {
     }
 }
 
-struct SessionBus {
+struct PrivateBus {
     address: String,
-    pid: u32,
+    daemon: Child,
 }
 
-impl SessionBus {
+impl PrivateBus {
     fn spawn() -> Self {
-        let output = Command::new("dbus-daemon")
+        let mut daemon = Command::new("dbus-daemon")
             .args([
-                "--session",
-                "--fork",
+                concat!(
+                    "--config-file=",
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/geoclue-bus.conf"
+                ),
+                "--nofork",
                 "--print-address=1",
-                "--print-pid=1",
-                "--nopidfile",
             ])
-            .output()
-            .expect("dbus-daemon should be available in the linux proof environment");
-        assert!(
-            output.status.success(),
-            "dbus-daemon failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8(output.stdout).expect("dbus-daemon stdout should be utf-8");
-        let mut lines = stdout.lines();
-        let address = lines.next().expect("dbus-daemon should print an address");
-        let pid = lines
-            .next()
-            .expect("dbus-daemon should print a pid")
-            .parse::<u32>()
-            .expect("dbus-daemon pid should parse");
-
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start private dbus-daemon");
+        let mut address = String::new();
+        BufReader::new(daemon.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        assert!(!address.is_empty(), "private dbus-daemon failed to start");
         Self {
-            address: address.to_owned(),
-            pid,
+            address: address.trim_end().to_owned(),
+            daemon,
         }
     }
 }
 
-impl Drop for SessionBus {
+impl Drop for PrivateBus {
     fn drop(&mut self) {
-        let _ = Command::new("kill").arg(self.pid.to_string()).status();
-    }
-}
-
-struct EnvVarGuard {
-    key: &'static str,
-    previous: Option<OsString>,
-}
-
-impl EnvVarGuard {
-    fn set(key: &'static str, value: &str) -> Self {
-        let previous = env::var_os(key);
-        // SAFETY: This test serializes all environment mutation with `ENV_LOCK`
-        // and does not spawn additional threads that read the environment.
-        // SAFETY: This test serializes all environment mutation with `ENV_LOCK`
-        // and does not spawn additional threads that read the process environment.
-        #[expect(
-            unsafe_code,
-            reason = "Rust 2024 requires explicit env mutation acknowledgement."
-        )]
-        unsafe {
-            env::set_var(key, value);
-        }
-
-        Self { key, previous }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match &self.previous {
-            Some(previous) => {
-                // SAFETY: Matches the serialized environment mutation contract above.
-                #[expect(
-                    unsafe_code,
-                    reason = "Rust 2024 requires explicit env mutation acknowledgement."
-                )]
-                unsafe {
-                    env::set_var(self.key, previous);
-                }
-            }
-            None => {
-                // SAFETY: Matches the serialized environment mutation contract above.
-                #[expect(
-                    unsafe_code,
-                    reason = "Rust 2024 requires explicit env mutation acknowledgement."
-                )]
-                unsafe {
-                    env::remove_var(self.key);
-                }
-            }
-        }
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
     }
 }
