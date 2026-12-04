@@ -77,9 +77,7 @@ pub trait GeoIpLookup {
 
 impl GeoIpLookup for rs_geoip::GeoIpResolver {
     fn lookup_ip(&self, ip: IpAddr) -> Result<Option<rs_geoip::GeoFix>, rs_geoip::GeoIpError> {
-        // Keep mapped clients working with the minimum supported city reader (0.6.0).
-        // Custom GeoIpLookup implementations still receive the caller's address.
-        self.lookup_ip(ip.to_canonical())
+        rs_geoip::GeoIpResolver::lookup_ip(self, ip)
     }
 }
 

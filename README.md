@@ -51,10 +51,10 @@ local city pack to [rs-geoip](https://crates.io/crates/rs-geoip). The fallback
 helper returns the source and marks IP results as approximate. Permission denial
 and unclassified platform errors return directly without consulting the IP resolver. A timeout also skips IP lookup because
 permission may still be pending when the deadline expires.
-The [rs-geoip 0.6.0 city pack](https://github.com/codixor/rs-geoip/releases/tag/v0.6.0)
+The [rs-geoip 0.6.1 city pack](https://github.com/codixor/rs-geoip/releases/tag/v0.6.1)
 covers both IPv4 and IPv6. The built-in resolver treats IPv4-mapped IPv6 clients as IPv4. Custom resolvers receive the original address. An address outside the supplied pack returns no fix.
 Callers implementing `GeoIpLookup` should upgrade their direct rs-geoip dependency
-to 0.6 because the trait uses its public types. The default system API needs no pack.
+to 0.6.1 because the trait uses its public types. The default system API needs no pack.
 
 ```sh
 cargo add sys-geo --features geo-ip-fallback
