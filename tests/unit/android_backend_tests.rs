@@ -114,7 +114,7 @@ mod jvm {
                             0 => assert!(matches!(result, Ok(Some(_)))),
                             1 => assert!(matches!(result, Err(SysGeoError::InvalidCoordinates))),
                             _ => {
-                                assert!(matches!(result, Err(SysGeoError::PlatformFailure { .. })))
+                                assert!(matches!(result, Err(SysGeoError::PlatformFailure { .. })));
                             }
                         }
                         continue;
