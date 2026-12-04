@@ -50,7 +50,7 @@ pub(super) async fn detect(timeout: Option<Duration>) -> Fix {
     // survive while Android is acquiring the fix.
     let mut active_returned_null = false;
     if timeout.is_some()
-        && let Some(mut request) = with_android_context(|env, context| {
+        && let Some((mut request, fine, sdk)) = with_android_context(|env, context| {
             let fine = location_grant(env, context)?;
             let manager = location_manager(env, context)?;
             let sdk = sdk_int(env)?;
@@ -58,7 +58,8 @@ pub(super) async fn detect(timeout: Option<Duration>) -> Fix {
             if sdk >= CURRENT_LOCATION_MIN_API {
                 for name in PROVIDERS {
                     if name != "passive" && provider_enabled(env, &manager, name, fine)? {
-                        return start_current_location(env, &manager, name).map(Some);
+                        return start_current_location(env, &manager, name)
+                            .map(|r| Some((r, fine, sdk)));
                     }
                 }
             }
@@ -69,7 +70,26 @@ pub(super) async fn detect(timeout: Option<Duration>) -> Fix {
             .await
             .map_err(|e| SysGeoError::platform_failure(ANDROID_BACKEND, e))?;
         request.cancel = None;
-        if let Some(point) = result? {
+        // Consent can change while the callback is queued. An unavailable
+        // context during this recheck must never authorize IP fallback.
+        let result = with_android_context(|env, context| {
+            let manager = location_manager(env, context)?;
+            finish_read(
+                env,
+                context,
+                &manager,
+                sdk,
+                fine,
+                result.map_err(AndroidError::Geo),
+            )
+        })
+        .map_err(|error| match error {
+            SysGeoError::BackendUnavailable(reason) => {
+                SysGeoError::platform_failure(ANDROID_BACKEND, reason)
+            }
+            other => other,
+        })?;
+        if let Some(point) = result {
             return Ok(Some(point));
         }
         active_returned_null = true;
@@ -383,6 +403,43 @@ fn latest_last_known_location(
     let fine = location_grant(env, context)?;
     let manager = location_manager(env, context)?;
     require_location_enabled(env, context, &manager, sdk)?;
+    let result = read_cache(env, &manager, sdk, fine, active_returned_null);
+    finish_read(env, context, &manager, sdk, fine, result)
+}
+
+// Check both successful reads and invalid coordinates before the caller can
+// expose a point or consult an IP resolver. Preserve terminal provider errors.
+fn finish_read(
+    env: &mut Env<'_>,
+    context: &JObject<'_>,
+    manager: &JObject<'_>,
+    sdk: i32,
+    started_fine: bool,
+    result: AndroidResult<Option<GeoPoint>>,
+) -> AndroidResult<Option<GeoPoint>> {
+    if matches!(
+        result,
+        Ok(_)
+            | Err(AndroidError::Geo(
+                SysGeoError::InvalidCoordinates | SysGeoError::PlatformFailure { .. }
+            ))
+    ) {
+        let fine = location_grant(env, context)?;
+        if started_fine && !fine {
+            return Err(SysGeoError::PermissionDenied.into());
+        }
+        require_location_enabled(env, context, manager, sdk)?;
+    }
+    result
+}
+
+fn read_cache(
+    env: &mut Env<'_>,
+    manager: &JObject<'_>,
+    sdk: i32,
+    fine: bool,
+    active_returned_null: bool,
+) -> AndroidResult<Option<GeoPoint>> {
     let mut newest_fix = None;
     let mut last_reply_null = active_returned_null;
     for name in PROVIDERS {
@@ -390,13 +447,13 @@ fn latest_last_known_location(
         if name == "passive" && !fine && sdk < 30 {
             continue;
         }
-        if !provider_enabled(env, &manager, name, fine)? {
+        if !provider_enabled(env, manager, name, fine)? {
             continue;
         }
         let provider = env.new_string(name)?;
         let location = env
             .call_method(
-                &manager,
+                manager,
                 jni_str!("getLastKnownLocation"),
                 jni_sig!("(Ljava/lang/String;)Landroid/location/Location;"),
                 &[JValue::Object(&provider)],
@@ -433,8 +490,6 @@ fn latest_last_known_location(
     if let Some((_, point)) = newest_fix {
         return Ok(Some(point));
     }
-    location_grant(env, context)?;
-    require_location_enabled(env, context, &manager, sdk)?;
     if last_reply_null {
         // AppOps can silently reject a location read even when both the runtime
         // permission and global switch are enabled. Null alone is inconclusive.

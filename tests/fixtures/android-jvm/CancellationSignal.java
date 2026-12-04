@@ -36,7 +36,29 @@ public final class CancellationSignal {
         public void staleThenNull() { staleFirst = true; }
         public void staleOnly() { staleOnly = true; }
 
+        private int change = -1;
+        private int reading;
+
+        public void configureRead(int change, int reading) {
+            resolver.locationMode = 3;
+            permissions.granted = permissions.fine = true;
+            this.change = change;
+            this.reading = reading;
+        }
+
+        private Location completeRead() {
+            if (change == 1) resolver.locationMode = 0;
+            if (change == 2) permissions.granted = false;
+            if (change == 3) permissions.fine = false;
+            if (reading == 2) return null;
+            Location result = new Location();
+            result.fresh = true;
+            result.invalid = reading == 1;
+            return result;
+        }
+
         public Location getLastKnownLocation(String provider) {
+            if (change >= 0) return completeRead();
             if (disableOnRead) resolver.locationMode = 0;
             if (staleOnly || (staleFirst && provider.equals("fused"))) return new Location();
             return null;
@@ -52,6 +74,7 @@ public final class CancellationSignal {
             this.signal = signal;
             if (revoked) throw new Revoked();
             this.callback = callback;
+            if (change >= 0) callback.accept(completeRead());
         }
 
         public void revoke() { revoked = true; }
