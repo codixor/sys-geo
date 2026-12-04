@@ -14,12 +14,14 @@ include = ["/src/**", "/tests/**", "/examples/**", "/Cargo.toml", "/Cargo.lock",
 [features]
 default = []
 geo-ip-fallback = ["dep:rs-geoip"]
+country-verification = ["dep:rs-boundaries"]
 
 [dependencies]
+rs-boundaries = { version = "0.4.0", default-features = false, optional = true }
 futures-timer = { version = "3.0.4", features = ["wasm-bindgen"] }
 cfg-if = "1.0.5"
 thiserror = "2.0.21"
-rs-geoip = { version = "0.2.0", default-features = false, features = ["city"], optional = true }
+rs-geoip = { version = "0.6.0", default-features = false, features = ["city"], optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))'.dependencies]
 zbus = "6.6.0"

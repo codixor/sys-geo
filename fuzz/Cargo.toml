@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-rs-geoip = { version = "0.2.0", default-features = false, features = ["city"] }
+rs-geoip = { version = "0.6.0", default-features = false, features = ["city"] }
 sys-geo = { path = "..", features = ["geo-ip-fallback"] }
 
 [[bin]]

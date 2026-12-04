@@ -51,12 +51,46 @@ local city pack to [rs-geoip](https://crates.io/crates/rs-geoip). The fallback
 helper returns the source and marks IP results as approximate. Permission denial
 and unclassified platform errors return directly without consulting the IP resolver. A timeout also skips IP lookup because
 permission may still be pending when the deadline expires.
-The published `rs-geoip` 0.2 packed city database covers IPv4. Its resolver
-returns `Ok(None)` for IPv6; custom resolvers can supply IPv6 coverage. No dataset or IP-discovery
-service is required for the default system API.
+The [rs-geoip 0.6.0 city pack](https://github.com/codixor/rs-geoip/releases/tag/v0.6.0)
+covers both IPv4 and IPv6. An address outside the supplied pack returns no fix.
+Callers implementing `GeoIpLookup` should upgrade their direct rs-geoip dependency
+to 0.6 because the trait uses its public types. The default system API needs no pack.
 
 ```sh
 cargo add sys-geo --features geo-ip-fallback
+```
+
+## Optional offline country verification
+
+Enable `country-verification` to check a point against a local
+[rs-boundaries 0.4.0 pack](https://github.com/codixor/rs-boundaries/releases/tag/v0.4.0).
+Verify SHA256SUMS, keep the data notice and reuse the opened map. This works
+without IP fallback. Pass a device point and an optional independent country
+label to `GeoPoint::assess_country`.
+
+```rust
+# #[cfg(feature = "country-verification")]
+# fn check(point: sys_geo::GeoPoint) -> Result<(), sys_geo::boundaries::Error> {
+use sys_geo::boundaries::{Boundaries, CountryPolicy};
+let map = Boundaries::open("boundaries.bin")?;
+let evidence = point.assess_country(&map, None)?;
+let candidate = evidence.select(CountryPolicy::Boundary);
+let verified = evidence.select(CountryPolicy::RequireAgreement);
+println!("{candidate:?} {verified:?}");
+# Ok(())
+# }
+```
+
+With both features, call `fix.assess_country(&map)` after a successful lookup.
+The result retains every matching ID and the provider code. Strict selection
+requires one unambiguous two-letter country matching the label. A device
+point without a label can suggest a country but cannot establish agreement.
+Check the status for missing coverage, water, conflicting labels and policy
+differences. A match cannot improve IP precision or establish a time zone.
+Verification performs no network access, permission request or second IP lookup.
+
+```sh
+cargo run --example geo_ip_fallback --features geo-ip-fallback,country-verification -- 1.178.20.0 ip-city-packed-paged.bin --boundaries boundaries.bin
 ```
 
 ## Examples

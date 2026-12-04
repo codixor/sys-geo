@@ -34,6 +34,22 @@ pub struct GeoFix {
     pub country_code: Option<String>,
 }
 
+#[cfg(feature = "country-verification")]
+impl GeoFix {
+    /// Check the existing fix against local geometry without changing its
+    /// country, source or accuracy. No additional fallback is performed.
+    /// Use `CountryPolicy::RequireAgreement` for a unique corroborated label.
+    ///
+    /// # Errors
+    /// Returns a coordinate error if the fix is out of range.
+    pub fn assess_country<'a>(
+        &'a self,
+        map: &'a crate::boundaries::Boundaries,
+    ) -> Result<crate::boundaries::CountryEvidence<'a>, crate::boundaries::Error> {
+        self.point.assess_country(map, self.country_code.as_deref())
+    }
+}
+
 /// Error surface for opt-in `rs-geoip` fallback helpers.
 #[derive(Debug, Error)]
 pub enum GeoIpFallbackError {
@@ -86,7 +102,7 @@ where
 ///
 /// Permission errors, unclassified failures, and timeouts return to the caller.
 /// A deadline can expire while the host is still determining consent.
-/// The supplied packed city resolver supports IPv4. IPv6 returns `Ok(None)`.
+/// The packed resolver supports either address family when the pack covers it.
 ///
 /// # Errors
 ///

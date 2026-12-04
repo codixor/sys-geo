@@ -16,6 +16,8 @@ jobs:
       - run: rustc --version && cargo fmt --all --check && cargo fmt --manifest-path fuzz/Cargo.toml --check
       - run: cargo clippy --locked --all-features --all-targets -- -D warnings
       - run: cargo test --locked --no-default-features
+      - run: cargo test --locked --features country-verification --test country_verification
+      - run: cargo test --locked --features geo-ip-fallback --test geo_ip_fallback --test geo_ip_fallback_matrix
       - run: cargo test --locked --all-features
       - run: cargo doc --locked --all-features --no-deps
         env:
@@ -67,7 +69,7 @@ jobs:
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
       - if: matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-apple-darwin'
-        run: cargo test --locked --all-features --lib --test geo_ip_fallback --test geo_ip_fallback_matrix
+        run: cargo test --locked --all-features --lib --test geo_ip_fallback --test geo_ip_fallback_matrix --test country_verification
   audit:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
