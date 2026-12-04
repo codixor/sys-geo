@@ -8,6 +8,10 @@
 //! - [`GeoPoint`] for uniform latitude/longitude output
 //! - [`request_permission`] for explicit prompt-driven permission flows
 
+/// Offline country evidence, selection policies and the reusable pack reader.
+#[cfg(feature = "country-verification")]
+pub use rs_boundaries as boundaries;
+
 mod deadline;
 mod error;
 #[cfg(feature = "geo-ip-fallback")]
@@ -35,6 +39,7 @@ pub struct GeoPoint {
 impl GeoPoint {
     #[cfg(any(
         feature = "geo-ip-fallback",
+        feature = "country-verification",
         target_arch = "wasm32",
         target_os = "windows",
         target_os = "linux",
@@ -52,6 +57,26 @@ impl GeoPoint {
         } else {
             Err(SysGeoError::InvalidCoordinates)
         }
+    }
+
+    /// Compare this point with a local country pack and an optional provider label.
+    ///
+    /// Pass `None` for a device fix without an independent label. In that case
+    /// `CountryPolicy::Boundary` can suggest a country, while strict agreement
+    /// remains unavailable. This method never requests permission or looks up an IP.
+    ///
+    /// # Errors
+    /// Returns a coordinate error outside the valid latitude and longitude ranges.
+    #[cfg(feature = "country-verification")]
+    pub fn assess_country<'a>(
+        self,
+        map: &'a boundaries::Boundaries,
+        provider: Option<&'a str>,
+    ) -> Result<boundaries::CountryEvidence<'a>, boundaries::Error> {
+        let point = self
+            .validated()
+            .map_err(|_| boundaries::Error::Coordinate)?;
+        map.assess(point.latitude, point.longitude, provider)
     }
 
     /// Returns this point as a tuple.
