@@ -26,7 +26,7 @@ pub async fn request_permission() -> Result<PermissionStatus, SysGeoError>;
 | --- | --- | --- |
 | Windows | Checks the location app capability before requesting a position. Access revocation returns `PermissionDenied`. Windows versions without the capability API report `Unknown` and require an explicit grant in the current process. | Call `request_permission()` from a foreground UI thread to display the Windows prompt. |
 | Linux/BSD | Connects to GeoClue2 on the system D-Bus. A running service reports `Unknown` consent until the desktop agent decides. Headless sessions skip GeoClue; `SYS_GEO_SKIP_GEOCLUE=1` explicitly disables it. | The desktop agent manages consent. The helper returns `HostManagedPermission` when consent belongs to the host. |
-| Android | Checks the app's current runtime grants. A missing grant reports `Unknown` because the activity may need to open Settings. Detection requires a grant. Cached fixes use monotonic age and expire after five minutes. If enabled providers return only null readings, Android can be withholding location under its app access policy. This outcome also skips IP fallback. | Request runtime permissions from the host activity when the helper returns `HostManagedPermission`. |
+| Android | Checks the app's current runtime grants. A missing grant reports `Unknown` because the activity may need to open Settings. Detection requires a grant. Both active and cached reads recheck the location switch and runtime grants before returning a fix or allowing fallback. Losing fine access during a read requires a fresh request. Cached fixes use monotonic age and expire after five minutes. If enabled providers return only null readings, Android can be withholding location under its app access policy. This outcome also skips IP fallback. | Request runtime permissions from the host activity when the helper returns `HostManagedPermission`. |
 | macOS / iOS | Core Location delegates deliver the result on the main run loop. Keep the host event loop running while awaiting either operation. Undetermined consent yields `PermissionRequired` during detection. | Explicitly requests authorization. Configure the location usage descriptions in the app's Info.plist. |
 | Browser | Uses the Permissions API where available and reports `Unknown` if the status cannot be read. Detection can display the browser's location prompt. | Starts a cancellable geolocation watch and clears it after the first result, error or cancellation. |
 
@@ -34,7 +34,7 @@ pub async fn request_permission() -> Result<PermissionStatus, SysGeoError>;
 permission waits and position acquisition. Zero skips provider startup. As with
 other asynchronous operations, the executor and host event loop must run for the
 caller to observe timeout and cancellation. An in-flight synchronous OS call
-can finish before Rust regains control.
+can finish before Rust regains control. Late fixes and fallback-eligible results expire when control returns. Explicit permission denials remain terminal.
 
 The base crate remains system-first:
 
@@ -52,7 +52,7 @@ helper returns the source and marks IP results as approximate. Permission denial
 and unclassified platform errors return directly without consulting the IP resolver. A timeout also skips IP lookup because
 permission may still be pending when the deadline expires.
 The [rs-geoip 0.6.0 city pack](https://github.com/codixor/rs-geoip/releases/tag/v0.6.0)
-covers both IPv4 and IPv6. An address outside the supplied pack returns no fix.
+covers both IPv4 and IPv6. The built-in resolver treats IPv4-mapped IPv6 clients as IPv4. Custom resolvers receive the original address. An address outside the supplied pack returns no fix.
 Callers implementing `GeoIpLookup` should upgrade their direct rs-geoip dependency
 to 0.6 because the trait uses its public types. The default system API needs no pack.
 

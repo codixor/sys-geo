@@ -26,7 +26,21 @@ pub(crate) async fn within<T>(
         if start.elapsed() >= timeout || timer.as_mut().poll(cx).is_ready() {
             Poll::Ready(Err(SysGeoError::Timeout))
         } else {
-            operation.as_mut().poll(cx)
+            let result = operation.as_mut().poll(cx);
+            // A synchronous platform call may consume the remaining budget
+            // inside this poll, even when it returns Ready immediately.
+            if start.elapsed() >= timeout
+                && !matches!(
+                    result,
+                    Poll::Ready(Err(
+                        SysGeoError::PermissionDenied | SysGeoError::PermissionRequired
+                    ))
+                )
+            {
+                Poll::Ready(Err(SysGeoError::Timeout))
+            } else {
+                result
+            }
         }
     })
     .await
@@ -60,6 +74,31 @@ mod tests {
             pollster::block_on(within(Duration::MAX, async { Ok(42) })).unwrap(),
             42
         );
+    }
+
+    #[test]
+    fn late_completions_cannot_return_a_fix_or_enable_fallback() {
+        for result in [
+            Ok(Some(1)),
+            Ok(None),
+            Err(SysGeoError::InvalidCoordinates),
+            Err(SysGeoError::BackendUnavailable("late")),
+        ] {
+            let late = pollster::block_on(within(Duration::from_millis(5), async {
+                std::thread::sleep(Duration::from_millis(15));
+                result
+            }));
+            assert!(matches!(late, Err(SysGeoError::Timeout)));
+        }
+    }
+
+    #[test]
+    fn late_denial_stays_terminal() {
+        let late = pollster::block_on(within::<()>(Duration::from_millis(5), async {
+            std::thread::sleep(Duration::from_millis(15));
+            Err(SysGeoError::PermissionDenied)
+        }));
+        assert!(matches!(late, Err(SysGeoError::PermissionDenied)));
     }
 
     #[test]

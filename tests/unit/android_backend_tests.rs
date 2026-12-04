@@ -64,6 +64,8 @@ mod jvm {
                     "android/provider/Settings",
                     "android/provider/Settings$Secure",
                     "android/location/Location",
+                    "android/os/Build",
+                    "android/os/Build$VERSION",
                     "android/os/SystemClock",
                     "android/os/CancellationSignal",
                     "android/os/CancellationSignal$Revoked",
@@ -89,6 +91,67 @@ mod jvm {
             test(env, &manager);
             Ok::<_, JniError>(())
         })
+        .unwrap();
+    }
+
+    // Use the sole fixture owning ndk-context to exercise both real detect paths.
+    fn exercise_consent_changes(env: &mut Env<'_>, manager: &JObject<'_>) {
+        for timeout in [None, Some(Duration::from_secs(2))] {
+            for change in 0..=3 {
+                // unchanged, switch off, revoke, downgrade
+                for reading in 0..=2 {
+                    // fresh, invalid, null
+                    env.call_method(
+                        manager,
+                        jni_str!("configureRead"),
+                        jni_sig!("(II)V"),
+                        &[JValue::Int(change), JValue::Int(reading)],
+                    )
+                    .unwrap();
+                    let result = pollster::block_on(detect(timeout));
+                    if change == 0 {
+                        match reading {
+                            0 => assert!(matches!(result, Ok(Some(_)))),
+                            1 => assert!(matches!(result, Err(SysGeoError::InvalidCoordinates))),
+                            _ => {
+                                assert!(matches!(result, Err(SysGeoError::PlatformFailure { .. })));
+                            }
+                        }
+                        continue;
+                    }
+                    assert!(
+                        matches!(
+                            result,
+                            Err(SysGeoError::PermissionDenied | SysGeoError::PermissionRequired)
+                        ),
+                        "{result:?}"
+                    );
+                    #[cfg(feature = "geo-ip-fallback")]
+                    {
+                        struct NoLookup;
+                        impl crate::GeoIpLookup for NoLookup {
+                            fn lookup_ip(
+                                &self,
+                                _: std::net::IpAddr,
+                            ) -> Result<Option<rs_geoip::GeoFix>, rs_geoip::GeoIpError>
+                            {
+                                panic!("access changed during acquisition")
+                            }
+                        }
+                        assert!(matches!(
+                            crate::apply_geo_ip_fallback(result, [192, 0, 2, 1].into(), &NoLookup),
+                            Err(crate::GeoIpFallbackError::System(_))
+                        ));
+                    }
+                }
+            }
+        }
+        env.call_method(
+            manager,
+            jni_str!("configureRead"),
+            jni_sig!("(II)V"),
+            &[JValue::Int(0), JValue::Int(0)],
+        )
         .unwrap();
     }
 
@@ -125,6 +188,7 @@ mod jvm {
                 );
             }
             let _release = ReleaseContext;
+            exercise_consent_changes(env, manager);
             assert_eq!(
                 pollster::block_on(permission_status()).unwrap(),
                 PermissionStatus::Granted

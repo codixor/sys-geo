@@ -92,7 +92,11 @@ fn real_dual_stack_resolver_preserves_conflicting_labels_and_system_precedence()
         .encode_bytes_with_ipv6(&zones, &[Ipv6CityRange::new(v6, v6, 0)])
         .unwrap();
     let resolver = GeoIpResolver::from_paged_packed_bytes(&bytes).unwrap();
-    for ip in ["0.0.0.1".parse().unwrap(), v6.into()] {
+    for ip in [
+        "0.0.0.1".parse().unwrap(),
+        "::ffff:0.0.0.1".parse().unwrap(),
+        v6.into(),
+    ] {
         let fix = apply_geo_ip_fallback(Ok(None), ip, &resolver)
             .unwrap()
             .unwrap();
