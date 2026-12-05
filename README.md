@@ -107,6 +107,19 @@ Run the fallback example with an IP address and a local paged city pack:
 cargo run --example geo_ip_fallback --features geo-ip-fallback -- 192.0.2.1 /path/to/ip-city-packed-paged.bin
 ```
 
+## CI and releases
+
+Changes to `main` require a pull request and three passing Ubuntu jobs
+(`test`, `audit` and `fuzz`). No second reviewer is required. CI uses
+Rust 1.100.0 and a pinned nightly for AddressSanitizer fuzzing. Run the
+platform checks below separately when changing a platform backend.
+
+Only repository administrators can create, move or delete `v*` tags.
+To release, merge the version change first and tag the merged commit with
+the exact Cargo version prefixed by `v`. The release workflow checks the
+live tag and main history, repeats the Linux checks, then publishes to
+crates.io and GitHub. The `cratesio` environment accepts version tags only.
+
 ## Validation
 
 Run `cargo deny --locked --all-features check` to check the dependency graph.
