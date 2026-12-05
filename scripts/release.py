@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tomllib
 from urllib.error import HTTPError
@@ -45,22 +46,45 @@ def registry_commit(name, version):
     return git["sha1"]
 
 
-def inspect():
+def verify_source(tag):
+    """Check the event, live tag and main history before accessing the registry."""
+    ref = f"refs/tags/{tag}"
+    if os.environ.get("GITHUB_EVENT_NAME") != "push" or os.environ.get("GITHUB_REF") != ref:
+        raise SystemExit(f"Push the tag matching Cargo.toml ({tag}) to release")
+
+    def git(*args):
+        try:
+            return subprocess.check_output(
+                ["git", *args], text=True, stderr=subprocess.PIPE
+            ).strip()
+        except subprocess.CalledProcessError as error:
+            raise SystemExit(f"Cannot verify release refs: {error.stderr.strip()}") from error
+
+    head = git("rev-parse", "HEAD")
+    if head != os.environ.get("GITHUB_SHA"):
+        raise SystemExit("Checkout differs from the triggering commit")
+    # Refresh both refs after any environment wait. A deleted tag must fail
+    # even when the checkout still contains the original local tag.
+    git("fetch", "--quiet", "--no-tags", "origin",
+        "+refs/heads/main:refs/remotes/origin/main", f"+{ref}:refs/verify/release")
+    if git("rev-parse", "refs/verify/release^{commit}") != head:
+        raise SystemExit(f"Live tag {tag} differs from the triggering commit")
+    if subprocess.run(["git", "merge-base", "--is-ancestor", head, "refs/remotes/origin/main"]).returncode:
+        raise SystemExit("Release commit must be on main")
+    return head
+
+
+def checked_package():
     with Path("Cargo.toml").open("rb") as manifest:
         package = tomllib.load(manifest)["package"]
     name, version = package["name"], package["version"]
     tag = f"v{version}"
-    if os.environ["GITHUB_REF"] != f"refs/tags/{tag}":
-        raise SystemExit(f"Push the tag matching Cargo.toml ({tag}) to release")
+    head = verify_source(tag)
+    return name, version, tag, head
 
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    existing = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"],
-        capture_output=True, text=True,
-    )
-    if existing.returncode != 0 or existing.stdout.strip() != head:
-        raise SystemExit(f"Tag {tag} must exist and point to the checked-out commit {head}")
 
+def inspect():
+    name, version, tag, head = checked_package()
     published = registry_commit(name, version)
     if published is not None and published != head:
         raise SystemExit(f"Published {name} {version} came from {published}, but {tag} points to {head}")
@@ -79,6 +103,11 @@ def inspect():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--verify-source"]:
+        checked_package()
+        raise SystemExit(0)
+    if sys.argv[1:]:
+        raise SystemExit("Expected no arguments or --verify-source")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         for key, value in inspect().items():
             print(f"{key}={value}", file=output)
